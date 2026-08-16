@@ -44,7 +44,7 @@ $(bundleidprefix).startx.plist.cpp: startx.plist.cpp
 launchagents_PRE = $(bundleidprefix).startx.plist.cpp
 launchagents_DATA = $(launchagents_PRE:plist.cpp=plist)
 
-EXTRA_DIST = startx.plist.cpp
+EXTRA_DIST = meson.build startx.plist.cpp
 
 CLEANFILES = \
 	$(launchagents_DATA) \

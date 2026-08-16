@@ -69,6 +69,7 @@ CLEANFILES = \
 EXTRA_DIST = \
 	10-tmpdirs.cpp \
 	20-font_cache.cpp \
+	meson.build \
 	privileged_startx.plist.cpp \
 	privileged_startx.defs \
 	privileged_startx_types.h
