@@ -25,5 +25,7 @@
 		<true/>
 	<key>EnableTransactions</key>
 		<true/>
+	<key>ProcessType</key>
+		<string>Interactive</string>
 </dict>
 </plist>
