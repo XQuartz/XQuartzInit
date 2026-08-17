@@ -51,9 +51,9 @@ for dir in /tmp/.ICE-unix /tmp/.X11-unix /tmp/.font-unix ; do
 			echo "${dir} exists but is insecure.  It has been moved into ${saved}" >&2
 		fi
 
-		# Use mktemp rather than mkdir to avoid possible security issue
-		# if $dir exists and is a symlink (ie protect against a race
-		# against the above check)
+		XCOMM Use mktemp rather than mkdir to avoid possible security issue
+		XCOMM if $dir exists and is a symlink (ie protect against a race
+		XCOMM against the above check)
 		if ${MKTEMP} -d ${dir} > /dev/null 2>&1 ; then
 			chmod 1777 $dir
 			chown root:wheel $dir
