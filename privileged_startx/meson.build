@@ -60,7 +60,7 @@ foreach script : ['10-tmpdirs', '20-font_cache']
     input: f'@script@.cpp',
     output: script,
     command: [
-      cpp_rules, rawcpp, '@OUTPUT@', '@INPUT@', rawcpp_flags, cpp_files_flags,
+      cpp_rules, '@OUTPUT@', '@INPUT@', rawcpp, cpp_files_flags,
     ],
     install: true,
     install_dir: privstartxdir,
@@ -75,7 +75,7 @@ custom_target(
   input: 'privileged_startx.plist.cpp',
   output: f'@bundleidprefix@.privileged_startx.plist',
   command: [
-    cpp_rules, rawcpp, '@OUTPUT@', '@INPUT@', rawcpp_flags, cpp_files_flags,
+    cpp_rules, '@OUTPUT@', '@INPUT@', rawcpp, cpp_files_flags,
   ],
   install: true,
   install_dir: get_option('launchdaemons-dir'),

@@ -1,66 +1,20 @@
 # SPDX-License-Identifier: MIT
 
 prog_mig = find_program('mig')
-prog_sh = find_program('sh')
 
-rawcpp = find_program('cpp', required: false)
-if not rawcpp.found()
-  # 'dirs' replaces the PATH search rather than extending it, so it is only
-  # consulted as a fallback, matching AC_PATH_TOOL's $PATH:/bin:/usr/bin:... .
-  rawcpp = find_program(
-    'cpp',
-    dirs: ['/bin', '/usr/bin', '/usr/lib', '/usr/libexec', '/usr/ccs/lib',
-           '/usr/ccs/lbin', '/lib'],
-  )
-endif
-
-# Replacement for XORG_PROG_RAWCPP.  The .cpp sources here are shell scripts and
-# plists rather than C, so cpp has to be coaxed into behaving as a plain text
-# preprocessor: -undef keeps it from substituting predefined macros such as
-# 'unix' (which appears in the /tmp/.X11-unix paths that 10-tmpdirs creates),
-# and -traditional keeps it from collapsing the runs of whitespace that the
-# plists are indented with.  Under Cygwin 'unix' stays defined even with -undef,
-# so -ansi is needed alongside it.
-probe_cmd = 'echo \'@0@\' | \'@1@\' @2@ - 2>/dev/null | grep -c \'@3@\''
-
-rawcpp_flags = []
-foreach probe : [
-  {
-    'text': 'Does cpp redefine unix ?',
-    'match': 'unix',
-    'candidates': [[], ['-undef'], ['-undef', '-ansi']],
-  },
-  {
-    'text': 'Does cpp preserve   "whitespace"?',
-    'match': 'preserve   "',
-    'candidates': [[], ['-traditional']],
-  },
-]
-  usable = false
-  foreach extra : probe['candidates']
-    check = run_command(
-      prog_sh,
-      '-c',
-      probe_cmd.format(
-        probe['text'],
-        rawcpp.full_path(),
-        ' '.join(rawcpp_flags + extra),
-        probe['match'],
-      ),
-      check: false,
-    )
-    if check.stdout().strip() == '1'
-      rawcpp_flags += extra
-      usable = true
-      break
-    endif
-  endforeach
-  if not usable
-    error('@0@ is unusable as a raw preprocessor: it fails "@1@".'.format(
-      rawcpp.full_path(), probe['text']))
-  endif
-endforeach
-summary('raw preprocessor', ' '.join([rawcpp.full_path()] + rawcpp_flags))
+# Replacement for XORG_PROG_RAWCPP.  find_program('cpp') must not be used to
+# locate the preprocessor: 'cpp' is Meson's name for the C++ compiler, so the
+# [binaries] entry that $CXX or a machine file installs under that name wins over
+# the PATH search and the lookup hands back e.g. clang++, which is useless here
+# (https://github.com/mesonbuild/meson/issues/8434).  This subdirectory is only
+# built on Darwin, where /usr/bin/cpp is always present and, unlike the raw
+# preprocessors XORG_PROG_RAWCPP has to cope with elsewhere, needs neither -undef
+# to keep it from substituting predefined macros such as 'unix' (which appears in
+# the /tmp/.X11-unix paths that 10-tmpdirs creates) nor -traditional to keep it
+# from collapsing the runs of whitespace that the plists are indented with.  So
+# name it directly, as hw/xquartz/bundle/meson.build does in xserver.
+rawcpp = '/usr/bin/cpp'
+summary('raw preprocessor', rawcpp)
 
 # Replacement for cpprules.in's implicit .cpp rule.
 cpp_rules = find_program('cpp-rules.sh')

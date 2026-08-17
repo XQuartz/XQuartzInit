@@ -29,7 +29,7 @@ custom_target(
   input: 'startx.plist.cpp',
   output: f'@bundleidprefix@.startx.plist',
   command: [
-    cpp_rules, rawcpp, '@OUTPUT@', '@INPUT@', rawcpp_flags, cpp_files_flags,
+    cpp_rules, '@OUTPUT@', '@INPUT@', rawcpp, cpp_files_flags,
   ],
   install: true,
   install_dir: get_option('launchagents-dir'),
