@@ -37,7 +37,6 @@
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
-#include <asl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <launch.h>
@@ -48,6 +47,7 @@
 
 #include "lsx.h"
 #include "lsx_launch.h"
+#include "xqi_log.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -87,7 +87,7 @@ static int activate_socket(void)
     int fd = -1;
 
     if (err != 0 || count < 1) {
-        lsx_log("launchd_startx: no socket %s: %s", SOCKET_KEY, strerror(err ? err : ENOENT));
+        xqi_log_error("launchd_startx: no socket %s: %s", SOCKET_KEY, strerror(err ? err : ENOENT));
     } else {
         fd = fds[0];
         int flags = fcntl(fd, F_GETFD);
@@ -108,7 +108,7 @@ static xpc_connection_t _Nullable refuse_checkins(void)
                                                                    XPC_CONNECTION_MACH_SERVICE_LISTENER);
 
     if (listener == nil) {
-        lsx_log("launchd_startx: cannot listen on %s", XQI_CHECKIN_SERVICE);
+        xqi_log_error("launchd_startx: cannot listen on %s", XQI_CHECKIN_SERVICE);
         return nil;
     }
     xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
@@ -155,10 +155,7 @@ static int run_legacy(char **argv, char **envp)
 int main(int argc, char **argv, char **envp)
 {
     @autoreleasepool {
-        aslclient aslc = asl_open(BUNDLE_ID_PREFIX ".startx", BUNDLE_ID_PREFIX, ASL_OPT_NO_DELAY);
-
-        asl_log_descriptor(aslc, NULL, ASL_LEVEL_INFO, STDOUT_FILENO, ASL_LOG_DESCRIPTOR_WRITE);
-        asl_log_descriptor(aslc, NULL, ASL_LEVEL_NOTICE, STDERR_FILENO, ASL_LOG_DESCRIPTOR_WRITE);
+        xqi_log_init(BUNDLE_ID_PREFIX ".startx", "startx");
 
         /* https://github.com/XQuartz/XQuartz/issues/114 */
         char const * const home = getenv("HOME");
@@ -178,7 +175,7 @@ int main(int argc, char **argv, char **envp)
         /* Apps without XQuartzInitProtocol use the legacy flow. Run it before activating the socket so the legacy stub
          * can check in with launchd itself. */
         if (app_path == nil && argc >= 2) {
-            lsx_log("launchd_startx: no app (%s): running %s", app_error ? app_error.UTF8String : "unknown", argv[1]);
+            xqi_log("launchd_startx: no app (%s): running %s", app_error ? app_error.UTF8String : "unknown", argv[1]);
             return run_legacy(argv, envp);
         }
         if (app_path != nil) {
@@ -186,12 +183,12 @@ int main(int argc, char **argv, char **envp)
             bool legacy = protocol < XQI_APP_PROTOCOL_MIN;
 
             if (legacy && argc < 2) {
-                lsx_log("launchd_startx: %s has %s %d, and no fallback program is configured", app_path.UTF8String,
-                        XQI_APP_PROTOCOL_KEY, protocol);
+                xqi_log_error("launchd_startx: %s has %s %d, and no fallback program is configured",
+                              app_path.UTF8String, XQI_APP_PROTOCOL_KEY, protocol);
                 return EXIT_FAILURE;
             }
             if (legacy) {
-                lsx_log("launchd_startx: %s has %s %d: running %s", app_path.UTF8String, XQI_APP_PROTOCOL_KEY, protocol,
+                xqi_log("launchd_startx: %s has %s %d: running %s", app_path.UTF8String, XQI_APP_PROTOCOL_KEY, protocol,
                         argv[1]);
                 return run_legacy(argv, envp);
             }
@@ -207,7 +204,7 @@ int main(int argc, char **argv, char **envp)
         config.listener = xpc_connection_create_mach_service(XQI_CHECKIN_SERVICE, queue,
                                                              XPC_CONNECTION_MACH_SERVICE_LISTENER);
         if (config.listener == nil) {
-            lsx_log("launchd_startx: cannot listen on %s", XQI_CHECKIN_SERVICE);
+            xqi_log_error("launchd_startx: cannot listen on %s", XQI_CHECKIN_SERVICE);
             xpc_transaction_end();
             return EXIT_FAILURE;
         }

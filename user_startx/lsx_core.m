@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "lsx.h"
+#include "xqi_log.h"
 
 #include <errno.h>
 #include <string.h>
@@ -145,7 +146,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)armGiveUp:(unsigned)seconds
 {
     [self armTimer:seconds fire:^{
-        lsx_log("launchd_startx: no check-in, giving up");
+        xqi_log_error("launchd_startx: no check-in, giving up");
         [self finish:1];
     }];
 }
@@ -160,7 +161,7 @@ NS_ASSUME_NONNULL_BEGIN
         if (self->_trackedSrc != s) {
             return;
         }
-        lsx_log("launchd_startx: process %d exited", (int)pid);
+        xqi_log("launchd_startx: process %d exited", (int)pid);
         [self finish:0];
     });
     _trackedSrc = s;
@@ -177,9 +178,9 @@ NS_ASSUME_NONNULL_BEGIN
 
     if (r.error != nil || r.pid <= 0) {
         _launchedNew = false;
-        lsx_log("launchd_startx: launch failed: %s", r.error != nil ? r.error.UTF8String : "no process");
+        xqi_log_error("launchd_startx: launch failed: %s", r.error != nil ? r.error.UTF8String : "no process");
         if (_holder == 0) {
-            lsx_log("launchd_startx: waiting %u s for a check-in", _c.waitSeconds);
+            xqi_log("launchd_startx: waiting %u s for a check-in", _c.waitSeconds);
             [self armGiveUp:_c.waitSeconds];
         }
         return;
@@ -193,7 +194,7 @@ NS_ASSUME_NONNULL_BEGIN
 
     [self track:r.pid];
     [self armTimer:_c.warnSeconds fire:^{
-        lsx_log("launchd_startx: process %d has not checked in", (int)r.pid);
+        xqi_log("launchd_startx: process %d has not checked in", (int)r.pid);
     }];
 }
 
@@ -284,7 +285,7 @@ static void set_error(xpc_object_t reply, int err, const char *_Nullable message
     _holder = pid;
     [self cancelSource:&_timer];
     [self track:pid];
-    lsx_log("launchd_startx: process %d holds the DISPLAY socket", (int)pid);
+    xqi_log("launchd_startx: process %d holds the DISPLAY socket", (int)pid);
 }
 
 /* Populates the check-in reply. Returns true if the job must exit after sending the reply (ESTALE). */
@@ -351,7 +352,7 @@ static void set_error(xpc_object_t reply, int err, const char *_Nullable message
     xpc_dictionary_set_fd(sockets, XQI_SOCKET_DISPLAY, _fd);
     if (xpc_dictionary_get_value(sockets, XQI_SOCKET_DISPLAY) == nil) {
         /* Duplication failed; keep _fd so a later check-in can retry. */
-        lsx_log("launchd_startx: failed to duplicate the DISPLAY socket");
+        xqi_log_error("launchd_startx: failed to duplicate the DISPLAY socket");
         set_error(reply, EMFILE, "launchd_startx could not duplicate the DISPLAY socket.");
         return false;
     }
@@ -428,7 +429,7 @@ static void set_error(xpc_object_t reply, int err, const char *_Nullable message
     dispatch_async(_c.queue, ^{
         /* Bound how long check-ins wait so an unresponsive launch does not cause client timeouts. */
         [self arm:&self->_launchTimer seconds:self->_c.launchWaitSeconds fire:^{
-            lsx_log("launchd_startx: app launch did not report in time");
+            xqi_log_error("launchd_startx: app launch did not report in time");
             self->_launchPending = false;
             [self releaseDeferred];
             if (self->_holder == 0 && self.active) {
@@ -454,7 +455,7 @@ static void set_error(xpc_object_t reply, int err, const char *_Nullable message
     xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
         if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) {
             if (peer == XPC_ERROR_CONNECTION_INVALID && self.active) {
-                lsx_log("launchd_startx: check-in listener became invalid");
+                xqi_log_error("launchd_startx: check-in listener became invalid");
                 if (self->_holder == 0) {
                     [self finish:1];
                 }

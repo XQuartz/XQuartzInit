@@ -57,9 +57,6 @@ typedef void (^LSXLaunchDone)(LSXLaunchResult result);
 - (void)cancel;
 @end
 
-/* Logs a formatted line to stderr. */
-void lsx_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-
 /* Resolves which app to launch; external lookups are injected as blocks for testing. */
 @interface LSXResolver : NSObject
 @property (nonatomic, copy) NSString *_Nullable (^readPref)(NSString *key);

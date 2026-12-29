@@ -34,7 +34,8 @@ executable(
   ],
   # privileged_startx_types.h, which the MIG-generated headers include, lives
   # in this directory; '..' matches the autotools -I$(srcdir)/..
-  include_directories: [top_inc, include_directories('.', '..')],
+  include_directories: [top_inc, common_inc, include_directories('.', '..')],
+  link_with: xqi_log,
   # The generated headers are inputs to the hand-written sources as well.
   sources: [privileged_startx_mig[0], privileged_startx_mig[2]],
   c_args: [

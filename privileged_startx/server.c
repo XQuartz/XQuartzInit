@@ -43,8 +43,9 @@
 #include <stdbool.h>
 #include <sys/time.h>
 #include <launch.h>
-#include <asl.h>
 #include <errno.h>
+
+#include "xqi_log.h"
 
 #include "privileged_startx.h"
 #include "privileged_startxServer.h"
@@ -90,19 +91,19 @@ static mach_port_t checkin_or_register(char *bname) {
     /* We probably were not started by launchd or the old mach_init */
     kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &mp);
     if (kr != KERN_SUCCESS) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR, "mach_port_allocate(): %s", mach_error_string(kr));
+        xqi_log_error("mach_port_allocate(): %s", mach_error_string(kr));
         exit(EXIT_FAILURE);
     }
 
     kr = mach_port_insert_right(mach_task_self(), mp, mp, MACH_MSG_TYPE_MAKE_SEND);
     if (kr != KERN_SUCCESS) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR, "mach_port_insert_right(): %s", mach_error_string(kr));
+        xqi_log_error("mach_port_insert_right(): %s", mach_error_string(kr));
         exit(EXIT_FAILURE);
     }
 
     kr = bootstrap_register(bootstrap_port, bname, mp);
     if (kr != KERN_SUCCESS) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR, "bootstrap_register(): %s", mach_error_string(kr));
+        xqi_log_error("bootstrap_register(): %s", mach_error_string(kr));
         exit(EXIT_FAILURE);
     }
 
@@ -120,29 +121,28 @@ int server_main(const char *dir) {
 
     launch_data_t config = NULL, checkin = NULL, label = NULL;
     const char *labelstr = BUNDLE_ID_PREFIX".privileged_startx";
-    aslclient aslc;
 
     checkin = launch_data_new_string(LAUNCH_KEY_CHECKIN);
     if (!checkin) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR, "unable to create launchd checkin string");
+        xqi_log_error("unable to create launchd checkin string");
         exit(EXIT_FAILURE);
     }
 
     config = launch_msg(checkin);
     if (!config) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR, "could not send a message to launchd");
+        xqi_log_error("could not send a message to launchd");
         exit(EXIT_FAILURE);
     }
 
     if (launch_data_get_type(config) == LAUNCH_DATA_ERRNO) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR, "launchd checkin failed with error: %d %s", launch_data_get_errno(config), strerror(launch_data_get_errno(config)));
+        xqi_log_error("launchd checkin failed with error: %d %s",
+                      launch_data_get_errno(config), strerror(launch_data_get_errno(config)));
         exit(EXIT_FAILURE);
     }
 
     if(dir) {
         script_dir = dir;
-        asl_log(NULL, NULL, ASL_LEVEL_DEBUG,
-                "script directory set: %s", script_dir);
+        xqi_log_debug("script directory set: %s", script_dir);
     }
 
     label = launch_data_dict_lookup(config, LAUNCH_JOBKEY_LABEL);
@@ -150,30 +150,26 @@ int server_main(const char *dir) {
         labelstr = launch_data_get_string(label);
     }
 
-    aslc = asl_open(labelstr, BUNDLE_ID_PREFIX, ASL_OPT_NO_DELAY);
-    asl_log_descriptor(aslc, NULL, ASL_LEVEL_INFO, STDOUT_FILENO, ASL_LOG_DESCRIPTOR_WRITE);
-    asl_log_descriptor(aslc, NULL, ASL_LEVEL_NOTICE, STDERR_FILENO, ASL_LOG_DESCRIPTOR_WRITE);
+    xqi_log_init(labelstr, "privileged_startx");
 
 #ifdef LAUNCH_JOBKEY_MACHSERVICES
     launch_data_t tmv;
     tmv = launch_data_dict_lookup(config, LAUNCH_JOBKEY_TIMEOUT);
     if (tmv) {
         idle_timeout = launch_data_get_integer(tmv);
-        asl_log(NULL, NULL, ASL_LEVEL_DEBUG,
-                "idle timeout set: %ld seconds", idle_timeout);
+        xqi_log_debug("idle timeout set: %ld seconds", idle_timeout);
     }
 
     launch_data_t svc;
     svc = launch_data_dict_lookup(config, LAUNCH_JOBKEY_MACHSERVICES);
     if (!svc) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR, "no mach services");
+        xqi_log_error("no mach services");
         exit(EXIT_FAILURE);
     }
 
     svc = launch_data_dict_lookup(svc, BOOTSTRAP_NAME);
     if (!svc) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR, "no mach service: %s",
-                BOOTSTRAP_NAME);
+        xqi_log_error("no mach service: %s", BOOTSTRAP_NAME);
         exit(EXIT_FAILURE);
     }
 
@@ -183,8 +179,7 @@ int server_main(const char *dir) {
 #endif
 
     if (mp == MACH_PORT_NULL) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR, "NULL mach service: %s",
-                BOOTSTRAP_NAME);
+        xqi_log_error("NULL mach service: %s", BOOTSTRAP_NAME);
         exit(EXIT_FAILURE);
     }
 
@@ -192,8 +187,7 @@ int server_main(const char *dir) {
     kr = mach_port_insert_right(mach_task_self(), mp, mp,
                                 MACH_MSG_TYPE_MAKE_SEND);
     if (kr != KERN_SUCCESS) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR, "send right failed: %s",
-                mach_error_string(kr));
+        xqi_log_error("send right failed: %s", mach_error_string(kr));
         exit(EXIT_FAILURE);
     }
 
@@ -209,8 +203,7 @@ int server_main(const char *dir) {
     /* Main event loop */
     kr = mach_msg_server(privileged_startx_server, mxmsgsz, mp, 0);
     if (kr != KERN_SUCCESS) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR,
-                "mach_msg_server(mp): %s", mach_error_string(kr));
+        xqi_log_error("mach_msg_server(mp): %s", mach_error_string(kr));
         exit(EXIT_FAILURE);
     }
 
@@ -239,17 +232,15 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
     /* script_dir contains a set of files to run with root privs when X11 starts */
     ftsp = fts_open((char * const *)path_argv, FTS_PHYSICAL, ftscmp);
     if(!ftsp) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR,
-                "do_privileged_startx: fts_open(%s): %s",
-                script_dir, strerror(errno));
+        xqi_log_error("do_privileged_startx: fts_open(%s): %s",
+                      script_dir, strerror(errno));
         return KERN_FAILURE;
     }
 
     /* Grab our dir */
     ftsent = fts_read(ftsp);
     if(!ftsent) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR,
-                "do_privileged_startx: fts_read(): %s", strerror(errno));
+        xqi_log_error("do_privileged_startx: fts_read(): %s", strerror(errno));
         fts_close(ftsp);
         return KERN_FAILURE;
     }
@@ -257,8 +248,7 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
     /* Get a list of the files in this directory */
     ftsent = fts_children(ftsp, 0);
     if(!ftsent) {
-        asl_log(NULL, NULL, ASL_LEVEL_ERR,
-                "do_privileged_startx: fts_children(): %s", strerror(errno));
+        xqi_log_error("do_privileged_startx: fts_children(): %s", strerror(errno));
         fts_close(ftsp);
         return KERN_FAILURE;
     }
@@ -281,9 +271,8 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
             /* Run it */
             error_code = system(fn_buf);
             if(error_code != 0) {
-                asl_log(NULL, NULL, ASL_LEVEL_ERR,
-                        "do_privileged_startx: %s: exited with status %d",
-                        fn_buf, error_code);
+                xqi_log_error("do_privileged_startx: %s: exited with status %d",
+                              fn_buf, error_code);
                 retval = KERN_FAILURE;
             }
         }

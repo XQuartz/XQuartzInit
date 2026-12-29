@@ -8,7 +8,8 @@ lsx_objc_args = ['-fblocks', '-fobjc-arc']
 lsx_core = static_library(
     'lsx_core',
     [config_h, 'lsx_core.m', 'lsx_util.m'],
-    include_directories: [top_inc, include_directories('../libXQuartzInit')],
+    include_directories: [top_inc, common_inc, include_directories('../libXQuartzInit')],
+    link_with: xqi_log,
     dependencies: dependency('appleframeworks', modules: ['Foundation']),
     objc_args: lsx_objc_args,
 )
@@ -16,7 +17,7 @@ lsx_core = static_library(
 executable(
     'launchd_startx',
     [config_h, 'launchd_startx.m', 'lsx_launch.m'],
-    include_directories: [top_inc, include_directories('../libXQuartzInit')],
+    include_directories: [top_inc, common_inc, include_directories('../libXQuartzInit')],
     link_with: lsx_core,
     dependencies: frameworks,
     objc_args: lsx_objc_args,

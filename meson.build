@@ -63,6 +63,7 @@ cpp_rules = find_program('cpp-rules.sh')
 # Paths baked into the launchd programs and plists. They must be fully resolved.
 launchd_libexecdir = prefix / get_option('libexecdir')
 
+subdir('common')
 subdir('privileged_startx')
 subdir('libXQuartzInit')
 subdir('user_startx')

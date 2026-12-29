@@ -1,28 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "lsx.h"
+#include "xqi_log.h"
 
 #include <errno.h>
 #include <spawn.h>
-#include <stdarg.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 NS_ASSUME_NONNULL_BEGIN
-
-void lsx_log(const char *fmt, ...)
-{
-    va_list ap;
-
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
-    fflush(stderr);
-}
 
 @implementation LSXResolver
 @end
@@ -65,7 +53,7 @@ int lsx_spawn_and_wait(char *_Nullable const argv[_Nonnull], char *_Nullable con
     int err = posix_spawnp(&child, argv[0], NULL, NULL, argv, envp);
 
     if (err != 0) {
-        lsx_log("launchd_startx: cannot run %s: %s", argv[0], strerror(err));
+        xqi_log_error("launchd_startx: cannot run %s: %s", argv[0], strerror(err));
         return 127;
     }
     while (waitpid(child, &status, 0) < 0) {
