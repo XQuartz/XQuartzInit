@@ -72,7 +72,7 @@ struct idle_globals idle_globals;
 #endif
 
 #ifndef SCRIPTDIR
-#define SCRIPTDIR="/usr/X11/lib/X11/xinit/privileged_startx.d"
+#define SCRIPTDIR "/usr/X11/lib/X11/xinit/privileged_startx.d"
 #endif
 
 /* Default script dir */

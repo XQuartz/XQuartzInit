@@ -34,7 +34,7 @@
 #include <stdio.h>
 
 #ifndef SCRIPTDIR
-#define SCRIPTDIR="/usr/X11/lib/X11/xinit/privileged_startx.d"
+#define SCRIPTDIR "/usr/X11/lib/X11/xinit/privileged_startx.d"
 #endif
 
 static void usage(const char *prog) {
