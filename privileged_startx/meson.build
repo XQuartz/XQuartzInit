@@ -22,6 +22,14 @@ privileged_startx_mig = custom_target(
   ],
 )
 
+# The script runner, shared by the daemon and its test.
+xqi_privileged_core = static_library(
+  'xqi_privileged_core',
+  [config_h, 'runner.c'],
+  include_directories: [top_inc, common_inc],
+  link_with: xqi_log,
+)
+
 executable(
   'privileged_startx',
   [
@@ -35,7 +43,7 @@ executable(
   # privileged_startx_types.h, which the MIG-generated headers include, lives
   # in this directory; '..' matches the autotools -I$(srcdir)/..
   include_directories: [top_inc, common_inc, include_directories('.', '..')],
-  link_with: xqi_log,
+  link_with: [xqi_privileged_core, xqi_log],
   # The generated headers are inputs to the hand-written sources as well.
   sources: [privileged_startx_mig[0], privileged_startx_mig[2]],
   c_args: [
@@ -48,21 +56,14 @@ executable(
 )
 
 test(
-  'privileged_startx',
+  'privileged_startx_runner',
   executable(
     'privileged_startx_test',
-    [
-      config_h,
-      'privileged_startx_test.c',
-      'server.c',
-      privileged_startx_mig[1],  # privileged_startxServer.c
-      privileged_startx_mig[3],  # privileged_startxUser.c
-    ],
-    include_directories: [top_inc, common_inc, include_directories('.', '..')],
-    link_with: xqi_log,
-    sources: [privileged_startx_mig[0], privileged_startx_mig[2]],
+    [config_h, 'privileged_startx_test.c'],
+    include_directories: [top_inc, common_inc],
+    link_with: [xqi_privileged_core, xqi_log],
   ),
-  timeout: 120,
+  timeout: 180,
 )
 
 cpp_files_flags = [

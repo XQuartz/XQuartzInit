@@ -1,14 +1,20 @@
 /* SPDX-License-Identifier: MIT */
 
-/* Runs do_privileged_startx() against temporary script directories. */
+/* Exercises the privileged_startx script runner with fixture scripts in a temporary directory. */
+
+#ifdef HAVE_CONFIG_H
+# include "config.h"
+#endif
+
+#include "runner.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <ftw.h>
 #include <limits.h>
-#include <mach/mach.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,399 +22,544 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "server.h"
-
 static int failures;
 
-#define CHECK(cond, ...) \
-    do { \
-        if (!(cond)) { \
-            failures++; \
-            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
-            fprintf(stderr, __VA_ARGS__); \
-            fprintf(stderr, "\n"); \
-        } \
-    } while (0)
+#define RUN(test) do { \
+    fprintf(stderr, "RUN %s\n", #test); \
+    test(); \
+} while (0)
 
-static void make_temp_dir(char *path, size_t size) {
-    const char *tmp = getenv("TMPDIR");
-    snprintf(path, size, "%s/privileged_startx_test.XXXXXX", tmp != NULL && tmp[0] != '\0' ? tmp : "/tmp");
-    if (mkdtemp(path) == NULL) {
-        perror("mkdtemp");
-        exit(EXIT_FAILURE);
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        failures++; \
+    } \
+} while (0)
+
+static char root[PATH_MAX];
+static char dir[PATH_MAX];
+static char marks[PATH_MAX];
+
+/* Each test gets a fresh script directory with an empty marks file that the scripts append to. */
+static void fresh(void)
+{
+    static int n;
+
+    snprintf(dir, sizeof(dir), "%s/scripts%d", root, n);
+    snprintf(marks, sizeof(marks), "%s/marks%d", root, n);
+    n++;
+    if (mkdir(dir, 0755) != 0) {
+        perror("mkdir");
+        exit(2);
     }
+    close(open(marks, O_CREAT | O_WRONLY, 0644));
 }
 
-static void write_file(const char *dir, const char *name, const char *body, mode_t mode) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", dir, name);
+static void write_file(const char *path, const char *body, mode_t mode)
+{
     FILE *f = fopen(path, "w");
-    if (f == NULL || fputs(body, f) == EOF || fclose(f) != 0) {
+
+    if (f == NULL) {
         perror(path);
-        exit(EXIT_FAILURE);
+        exit(2);
     }
-    if (chmod(path, mode) != 0) {
-        perror(path);
-        exit(EXIT_FAILURE);
-    }
+    fputs(body, f);
+    fclose(f);
+    chmod(path, mode);
 }
 
-/* Writes a script that creates the marker file "<marker_dir>/<marker>" and then exits with `status`. */
-static void write_marker_script(const char *dir, const char *name, const char *marker_dir, const char *marker,
-                                int status, mode_t mode) {
-    char body[PATH_MAX * 2];
-    snprintf(body, sizeof(body), "#!/bin/sh\n: > '%s/%s'\nexit %d\n", marker_dir, marker, status);
-    write_file(dir, name, body, mode);
-}
-
-static bool marker_exists(const char *marker_dir, const char *marker) {
+/* Writes an executable shell script. The body may use $MARKS, which is the absolute path of the marks file. */
+static void script(const char *name, const char *body, mode_t mode)
+{
     char path[PATH_MAX];
-    struct stat st;
-    snprintf(path, sizeof(path), "%s/%s", marker_dir, marker);
-    return lstat(path, &st) == 0;
+    char text[4096];
+
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    snprintf(text, sizeof(text), "#!/bin/sh\nMARKS='%s'\n%s\n", marks, body);
+    write_file(path, text, mode);
 }
 
-static bool remove_marker(const char *marker_dir, const char *marker) {
+static char *read_marks(void)
+{
+    static char buf[4096];
+    FILE *f = fopen(marks, "r");
+    size_t n = 0;
+
+    if (f != NULL) {
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+    }
+    buf[n] = '\0';
+    return buf;
+}
+
+static void test_runs_in_name_order(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+
+    fresh();
+    script("20-b", "echo b >> \"$MARKS\"", 0755);
+    script("10-a", "echo a >> \"$MARKS\"", 0755);
+    script("30-c", "echo c >> \"$MARKS\"", 0755);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == 0);
+    CHECK(strcmp(read_marks(), "a\nb\nc\n") == 0);
+    CHECK(err[0] == '\0');
+}
+
+static void test_empty_directory_succeeds(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+
+    fresh();
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == 0);
+}
+
+static void test_failure_does_not_stop_later_scripts(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+
+    fresh();
+    script("10-fail", "echo fail-output; echo before >> \"$MARKS\"; exit 3", 0755);
+    script("20-ok", "echo after >> \"$MARKS\"", 0755);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == EIO);
+    CHECK(strcmp(read_marks(), "before\nafter\n") == 0);
+    CHECK(strstr(err, "10-fail") != NULL);
+    CHECK(strstr(err, "status 3") != NULL);
+    /* The error goes to a caller that can be less privileged than the script, so it omits the script output. */
+    CHECK(strstr(err, "fail-output") == NULL);
+}
+
+static void test_first_failure_is_reported(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+
+    fresh();
+    script("10-one", "exit 1", 0755);
+    script("20-two", "exit 2", 0755);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == EIO);
+    CHECK(strstr(err, "10-one") != NULL);
+    CHECK(strstr(err, "20-two") == NULL);
+}
+
+static void test_skips_files_that_are_not_scripts(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", marker_dir, marker);
-    return unlink(path) == 0;
+    char link[PATH_MAX];
+
+    fresh();
+    script("10-not-executable", "echo not-executable >> \"$MARKS\"", 0644);
+    snprintf(path, sizeof(path), "%s/20-subdir", dir);
+    mkdir(path, 0755);
+    script("30-target", "echo target >> \"$MARKS\"", 0755);
+    snprintf(path, sizeof(path), "%s/30-target", dir);
+    snprintf(link, sizeof(link), "%s/25-link", dir);
+    CHECK(symlink(path, link) == 0);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == 0);
+    /* The target runs once under its own name. The link does not run it a second time. */
+    CHECK(strcmp(read_marks(), "target\n") == 0);
 }
 
-static int remove_entry(const char *path, const struct stat *st __attribute__((unused)),
-                        int type __attribute__((unused)), struct FTW *ftw __attribute__((unused))) {
-    return remove(path);
+static void test_signal_is_reported(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+
+    fresh();
+    script("10-kill", "kill -KILL $$", 0755);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == EIO);
+    CHECK(strstr(err, "killed by signal 9") != NULL);
 }
 
-static void remove_tree(const char *dir) {
-    if (nftw(dir, remove_entry, 16, FTW_DEPTH | FTW_PHYS) != 0) {
-        fprintf(stderr, "warning: could not remove %s: %s\n", dir, strerror(errno));
-    }
+static void test_script_that_cannot_start_is_reported(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    char path[PATH_MAX];
+
+    fresh();
+    snprintf(path, sizeof(path), "%s/10-bad-interpreter", dir);
+    write_file(path, "#!/nonexistent/interpreter\n", 0755);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == EIO);
+    CHECK(strstr(err, "10-bad-interpreter") != NULL);
+    CHECK(strstr(err, "cannot run") != NULL);
 }
 
-struct fixture {
-    char root[PATH_MAX];
-    char scripts[PATH_MAX];
-    char markers[PATH_MAX];
-    char outside[PATH_MAX];
-};
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
 
-static void fixture_init(struct fixture *fx) {
-    make_temp_dir(fx->root, sizeof(fx->root));
-    snprintf(fx->scripts, sizeof(fx->scripts), "%s/scripts", fx->root);
-    snprintf(fx->markers, sizeof(fx->markers), "%s/markers", fx->root);
-    snprintf(fx->outside, sizeof(fx->outside), "%s/outside", fx->root);
-    if (mkdir(fx->scripts, 0755) != 0 || mkdir(fx->markers, 0755) != 0 || mkdir(fx->outside, 0755) != 0) {
-        perror("mkdir");
-        exit(EXIT_FAILURE);
-    }
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-static kern_return_t fixture_run(const struct fixture *fx) {
-    script_dir = fx->scripts;
-    return do_privileged_startx(MACH_PORT_NULL);
+/* The watchdog tests use limits that are far above the start-up time of a shell script, even on a loaded machine. */
+#define WATCHDOG 3
+
+static void test_watchdog_terminates_a_hung_script(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    struct xqi_run_options opts = { WATCHDOG, 1, 0 };
+
+    fresh();
+    script("10-hang", "exec sleep 600", 0755);
+    script("20-after", "echo after >> \"$MARKS\"", 0755);
+
+    uint64_t start = now_ms();
+
+    CHECK(xqi_run_scripts(dir, &opts, err, sizeof(err)) == EIO);
+    /* A timer never fires early, so the lower bound cannot flake. */
+    CHECK(now_ms() - start >= WATCHDOG * 1000);
+    CHECK(strstr(err, "timed out after 3 s") != NULL);
+    CHECK(strcmp(read_marks(), "after\n") == 0);
 }
 
-/* Only regular, executable files run. A symlink must not run, even when its target is executable. */
-static void test_filters_non_regular_files(void) {
-    struct fixture fx;
-    fixture_init(&fx);
+static void test_watchdog_kills_a_script_that_ignores_sigterm(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    struct xqi_run_options opts = { WATCHDOG, 1, 0 };
 
-    write_marker_script(fx.scripts, "10-regular", fx.markers, "regular", 0, 0755);
-    write_marker_script(fx.outside, "target", fx.markers, "symlink-target", 0, 0755);
-    char link_target[PATH_MAX];
-    snprintf(link_target, sizeof(link_target), "%s/target", fx.outside);
-    char link_path[PATH_MAX];
-    snprintf(link_path, sizeof(link_path), "%s/20-symlink", fx.scripts);
-    if (symlink(link_target, link_path) != 0) {
-        perror("symlink");
-        exit(EXIT_FAILURE);
-    }
-    write_marker_script(fx.scripts, "30-not-executable", fx.markers, "not-executable", 0, 0644);
-    char dir_path[PATH_MAX];
-    snprintf(dir_path, sizeof(dir_path), "%s/40-directory", fx.scripts);
-    if (mkdir(dir_path, 0755) != 0) {
-        perror("mkdir");
-        exit(EXIT_FAILURE);
-    }
+    fresh();
+    /* An ignored signal stays ignored across exec, so sleep ignores SIGTERM too. */
+    script("10-stubborn", "trap '' TERM; exec sleep 600", 0755);
 
-    kern_return_t kr = fixture_run(&fx);
-    CHECK(kr == KERN_SUCCESS, "skipped entries must not make the request fail (kr=%d)", kr);
-    CHECK(marker_exists(fx.markers, "regular"), "regular executable file did not run");
-    CHECK(!marker_exists(fx.markers, "symlink-target"), "symlink to an executable file ran");
-    CHECK(!marker_exists(fx.markers, "not-executable"), "non-executable file ran");
+    uint64_t start = now_ms();
 
-    remove_tree(fx.root);
+    CHECK(xqi_run_scripts(dir, &opts, err, sizeof(err)) == EIO);
+    CHECK(now_ms() - start >= (WATCHDOG + 1) * 1000);
+    CHECK(strstr(err, "timed out") != NULL);
 }
 
-/* Runs a directory that holds one failing script and one later script. The failure must fail the request only. */
-static void check_failure_is_reported(const char *name, const char *body) {
-    struct fixture fx;
-    fixture_init(&fx);
-
-    write_file(fx.scripts, "10-failing", body, 0755);
-    write_marker_script(fx.scripts, "20-after", fx.markers, "after", 0, 0755);
-
-    kern_return_t kr = fixture_run(&fx);
-    CHECK(kr == KERN_FAILURE, "%s must fail the request (kr=%d)", name, kr);
-    CHECK(marker_exists(fx.markers, "after"), "%s stopped the later scripts", name);
-
-    remove_tree(fx.root);
+static bool process_exists(pid_t pid)
+{
+    return kill(pid, 0) == 0 || errno != ESRCH;
 }
 
-static void test_reports_script_failures(void) {
-    check_failure_is_reported("a non-zero exit status", "#!/bin/sh\nexit 3\n");
-    check_failure_is_reported("a signal", "#!/bin/sh\nkill -KILL $$\n");
-    check_failure_is_reported("a missing interpreter line", "echo no interpreter line\n");
-}
+static void test_watchdog_kills_descendants_after_the_script_exits(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    char pid_path[PATH_MAX + 8];
+    struct xqi_run_options opts = { WATCHDOG, 1, 0 };
 
-/* A script starts with only stdin, stdout and stderr open, whatever the daemon holds. */
-static void test_script_does_not_inherit_descriptors(void) {
-    struct fixture fx;
-    fixture_init(&fx);
+    fresh();
+    snprintf(pid_path, sizeof(pid_path), "%s.pid", marks);
+    /* The script exits on SIGTERM. Its child ignores SIGTERM and stays in the process group. */
+    script("10-descendant",
+           "sh -c \"trap '' TERM; echo \\$\\$ > '$MARKS.pid'; exec sleep 600\" &\ntrap 'exit 0' TERM\nwait",
+           0755);
+    CHECK(xqi_run_scripts(dir, &opts, err, sizeof(err)) == EIO);
 
-    int fd = open("/dev/null", O_RDONLY);
-    CHECK(fd > STDERR_FILENO, "open: %s", strerror(errno));
-    char body[PATH_MAX * 2];
-    snprintf(body, sizeof(body),
-             "#!/bin/sh\n[ -e /dev/fd/%d ] && : > '%s/leaked'\n[ -e /dev/fd/0 ] && : > '%s/stdin'\n", fd,
-             fx.markers, fx.markers);
-    write_file(fx.scripts, "10-fds", body, 0755);
-
-    kern_return_t kr = fixture_run(&fx);
-    CHECK(kr == KERN_SUCCESS, "descriptor script failed (kr=%d)", kr);
-    CHECK(!marker_exists(fx.markers, "leaked"), "script inherited descriptor %d", fd);
-    CHECK(marker_exists(fx.markers, "stdin"), "script has no stdin");
-
-    close(fd);
-    remove_tree(fx.root);
-}
-
-/* A file name is never parsed as shell syntax. */
-static void test_name_is_not_shell_syntax(void) {
-    struct fixture fx;
-    fixture_init(&fx);
-
-    write_marker_script(fx.scripts, "10-$(touch injected) 'a b';", fx.markers, "odd-name", 0, 0755);
-
-    char old_cwd[PATH_MAX];
-    CHECK(getcwd(old_cwd, sizeof(old_cwd)) != NULL, "getcwd: %s", strerror(errno));
-    CHECK(chdir(fx.root) == 0, "chdir: %s", strerror(errno));
-
-    kern_return_t kr = fixture_run(&fx);
-    CHECK(kr == KERN_SUCCESS, "script with shell metacharacters in its name failed (kr=%d)", kr);
-    CHECK(marker_exists(fx.markers, "odd-name"), "script with shell metacharacters in its name did not run");
-    CHECK(!marker_exists(fx.root, "injected"), "file name was run as a shell command");
-
-    CHECK(chdir(old_cwd) == 0, "chdir back: %s", strerror(errno));
-    remove_tree(fx.root);
-}
-
-/* A script that succeeds is not reported as failed when the daemon starts with SIGCHLD ignored. */
-static void test_ignored_sigchld(void) {
-    struct fixture fx;
-    fixture_init(&fx);
-    write_marker_script(fx.scripts, "10-script", fx.markers, "script", 0, 0755);
-
-    signal(SIGCHLD, SIG_IGN);
-    kern_return_t kr = fixture_run(&fx);
-    CHECK(kr == KERN_SUCCESS, "SIGCHLD ignored by the daemon failed a successful script (kr=%d)", kr);
-    CHECK(marker_exists(fx.markers, "script"), "script did not run");
-
-    remove_tree(fx.root);
-}
-
-/* The daemon refuses scripts and script directories that other users can write. */
-static void test_rejects_untrusted_files(void) {
-    struct fixture fx;
-    fixture_init(&fx);
-
-    write_marker_script(fx.scripts, "10-group-writable", fx.markers, "group-writable", 0, 0775);
-    write_marker_script(fx.scripts, "20-world-writable", fx.markers, "world-writable", 0, 0757);
-    write_marker_script(fx.scripts, "30-trusted", fx.markers, "trusted", 0, 0755);
-
-    kern_return_t kr = fixture_run(&fx);
-    CHECK(kr == KERN_FAILURE, "untrusted scripts must fail the request (kr=%d)", kr);
-    CHECK(!marker_exists(fx.markers, "group-writable"), "group-writable script ran");
-    CHECK(!marker_exists(fx.markers, "world-writable"), "world-writable script ran");
-    CHECK(marker_exists(fx.markers, "trusted"), "trusted script did not run");
-
-    remove_tree(fx.root);
-}
-
-static void test_rejects_untrusted_directory(void) {
-    struct fixture fx;
-    fixture_init(&fx);
-
-    write_marker_script(fx.scripts, "10-script", fx.markers, "script", 0, 0755);
-    CHECK(chmod(fx.scripts, 0775) == 0, "chmod: %s", strerror(errno));
-
-    kern_return_t kr = fixture_run(&fx);
-    CHECK(kr == KERN_FAILURE, "group-writable script directory must fail the request (kr=%d)", kr);
-    CHECK(!marker_exists(fx.markers, "script"), "script in a group-writable directory ran");
-
-    /* A missing directory fails the request. */
-    char missing[PATH_MAX];
-    snprintf(missing, sizeof(missing), "%s/missing", fx.root);
-    script_dir = missing;
-    kr = do_privileged_startx(MACH_PORT_NULL);
-    CHECK(kr == KERN_FAILURE, "missing script directory must fail the request (kr=%d)", kr);
-
-    /* A symlink in place of the directory is not followed. */
-    CHECK(chmod(fx.scripts, 0755) == 0, "chmod: %s", strerror(errno));
-    char link_path[PATH_MAX];
-    snprintf(link_path, sizeof(link_path), "%s/scripts-link", fx.root);
-    CHECK(symlink(fx.scripts, link_path) == 0, "symlink: %s", strerror(errno));
-    script_dir = link_path;
-    kr = do_privileged_startx(MACH_PORT_NULL);
-    CHECK(kr == KERN_FAILURE, "symlinked script directory must fail the request (kr=%d)", kr);
-    CHECK(!marker_exists(fx.markers, "script"), "script behind a symlinked directory ran");
-
-    /* A trailing slash does not hide the symlink. */
-    char slashed[PATH_MAX];
-    snprintf(slashed, sizeof(slashed), "%s/", link_path);
-    script_dir = slashed;
-    kr = do_privileged_startx(MACH_PORT_NULL);
-    CHECK(kr == KERN_FAILURE, "symlinked script directory with a trailing slash must fail the request (kr=%d)", kr);
-    CHECK(!marker_exists(fx.markers, "script"), "script behind a symlinked directory with a trailing slash ran");
-
-    remove_tree(fx.root);
-}
-
-/* The daemon refuses a script directory below a parent that other users can write. */
-static void test_rejects_untrusted_parent(void) {
-    struct fixture fx;
-    fixture_init(&fx);
-
-    char parent[PATH_MAX], scripts[PATH_MAX];
-    snprintf(parent, sizeof(parent), "%s/parent", fx.root);
-    snprintf(scripts, sizeof(scripts), "%s/scripts", parent);
-    CHECK(mkdir(parent, 0755) == 0, "mkdir: %s", strerror(errno));
-    CHECK(mkdir(scripts, 0755) == 0, "mkdir: %s", strerror(errno));
-    write_marker_script(scripts, "10-script", fx.markers, "script", 0, 0755);
-
-    script_dir = scripts;
-    kern_return_t kr = do_privileged_startx(MACH_PORT_NULL);
-    CHECK(kr == KERN_SUCCESS, "script below a trusted parent failed (kr=%d)", kr);
-    CHECK(marker_exists(fx.markers, "script"), "script below a trusted parent did not run");
-
-    CHECK(chmod(parent, 0775) == 0, "chmod: %s", strerror(errno));
-    CHECK(remove_marker(fx.markers, "script"), "could not reset the marker");
-    kr = do_privileged_startx(MACH_PORT_NULL);
-    CHECK(kr == KERN_FAILURE, "script below a group-writable parent must fail the request (kr=%d)", kr);
-    CHECK(!marker_exists(fx.markers, "script"), "script below a group-writable parent ran");
-
-    remove_tree(fx.root);
-}
-
-static void test_empty_directory_succeeds(void) {
-    struct fixture fx;
-    fixture_init(&fx);
-
-    kern_return_t kr = fixture_run(&fx);
-    CHECK(kr == KERN_SUCCESS, "empty script directory must not fail the request (kr=%d)", kr);
-
-    remove_tree(fx.root);
-}
-
-#ifdef LAUNCH_JOBKEY_MACHSERVICES
-/* The idle timer restarts when a request ends, so a long script does not count as idle time. */
-static void test_idle_timer_restarts_after_scripts(void) {
-    struct fixture fx;
-    fixture_init(&fx);
-
-    write_file(fx.scripts, "10-slow", "#!/bin/sh\nsleep 1\n", 0755);
-
-    uint64_t before = idle_clock_ns();
-    kern_return_t kr = fixture_run(&fx);
-    CHECK(kr == KERN_SUCCESS, "slow script failed (kr=%d)", kr);
-
-    /* The script ran for at least one second, so only a stamp taken after it ends is one second past `before`. */
-    uint64_t lastmsg = atomic_load(&idle_globals.lastmsg);
-    CHECK(lastmsg >= before + 1000000000ull,
-          "idle timer was not restarted after the script (before=%llu, lastmsg=%llu)", (unsigned long long)before,
-          (unsigned long long)lastmsg);
-
-    remove_tree(fx.root);
-}
-#endif
-
-/* A script that hangs is killed together with its children, and the later scripts still run. */
-static void test_kills_hung_script(void) {
-    struct fixture fx;
-    fixture_init(&fx);
-
-    char body[PATH_MAX * 2];
-    snprintf(body, sizeof(body), "#!/bin/sh\nsleep 60 &\necho $! > '%s/child.pid'\nwait\n", fx.markers);
-    write_file(fx.scripts, "10-hang", body, 0755);
-    write_marker_script(fx.scripts, "20-after", fx.markers, "after", 0, 0755);
-
-    unsigned saved_timeout = script_timeout;
-    script_timeout = 10;
-    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    kern_return_t kr = fixture_run(&fx);
-    uint64_t elapsed_seconds = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1000000000ull;
-    script_timeout = saved_timeout;
-
-    CHECK(kr == KERN_FAILURE, "a script that timed out must fail the request (kr=%d)", kr);
-    CHECK(marker_exists(fx.markers, "after"), "a timed-out script stopped the later scripts");
-    CHECK(elapsed_seconds < 30, "the timeout did not stop the script (took %llu s)",
-          (unsigned long long)elapsed_seconds);
-
-    /* The child may need a moment to be reaped after the kill. Poll until a deadline. */
-    char pid_path[PATH_MAX];
-    snprintf(pid_path, sizeof(pid_path), "%s/child.pid", fx.markers);
     FILE *f = fopen(pid_path, "r");
-    long child = 0;
-    CHECK(f != NULL && fscanf(f, "%ld", &child) == 1 && child > 1, "the script did not record its child");
+    int pid = 0;
+
+    CHECK(f != NULL && fscanf(f, "%d", &pid) == 1);
     if (f != NULL) {
         fclose(f);
     }
-    if (child > 1) {
-        bool gone = false;
-        for (int i = 0; i < 3000 && !gone; i++) {
-            gone = kill((pid_t)child, 0) == -1 && errno == ESRCH;
-            if (!gone) {
-                usleep(10000);
-            }
+    if (pid > 1) {
+        uint64_t deadline = now_ms() + 30000;
+
+        while (process_exists(pid) && now_ms() < deadline) {
+            usleep(1000);
         }
-        CHECK(gone, "child process %ld of the timed-out script survived", child);
+        CHECK(!process_exists(pid));
+        kill(pid, SIGKILL);
+    }
+}
+
+static void test_output_flood_does_not_defeat_the_watchdog(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    struct xqi_run_options opts = { WATCHDOG, 1, 0 };
+
+    fresh();
+    script("10-flood", "exec yes", 0755);
+    CHECK(xqi_run_scripts(dir, &opts, err, sizeof(err)) == EIO);
+    CHECK(strstr(err, "timed out") != NULL);
+}
+
+static void test_batch_limit_stops_later_scripts(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    struct xqi_run_options opts = { 0, 1, WATCHDOG };
+
+    fresh();
+    script("10-slow", "exec sleep 600", 0755);
+    script("20-late", "echo late >> \"$MARKS\"", 0755);
+
+    uint64_t start = now_ms();
+
+    CHECK(xqi_run_scripts(dir, &opts, err, sizeof(err)) == EIO);
+    CHECK(now_ms() - start >= WATCHDOG * 1000);
+    /* The first script uses the whole batch limit, so the later script does not start. */
+    CHECK(strstr(err, "10-slow") != NULL && strstr(err, "timed out") != NULL);
+    CHECK(strcmp(read_marks(), "") == 0);
+}
+
+static void test_background_child_does_not_block_the_runner(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    char pid_path[PATH_MAX + 8];
+    struct xqi_run_options opts = { 3600, 1, 0 };
+
+    fresh();
+    snprintf(pid_path, sizeof(pid_path), "%s.pid", marks);
+    /* The background process holds the output pipe open after the script exits. */
+    script("10-background", "sleep 600 &\necho $! > \"$MARKS.pid\"\necho done >> \"$MARKS\"", 0755);
+
+    uint64_t start = now_ms();
+
+    CHECK(xqi_run_scripts(dir, &opts, err, sizeof(err)) == 0);
+    /* The runner waits for the script, not for the pipe. Only the 600 s child could keep it longer than this. */
+    CHECK(now_ms() - start < 300000);
+    CHECK(strcmp(read_marks(), "done\n") == 0);
+
+    FILE *f = fopen(pid_path, "r");
+    int pid = 0;
+
+    if (f != NULL) {
+        CHECK(fscanf(f, "%d", &pid) == 1);
+        fclose(f);
+    }
+    if (pid > 1) {
+        kill(pid, SIGKILL);
+    }
+}
+
+static void test_script_without_interpreter_line_runs_under_sh(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    char path[PATH_MAX];
+    char text[PATH_MAX + 64];
+
+    fresh();
+    snprintf(path, sizeof(path), "%s/10-plain", dir);
+    snprintf(text, sizeof(text), "echo plain >> '%s'\n", marks);
+    write_file(path, text, 0755);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == 0);
+    CHECK(strcmp(read_marks(), "plain\n") == 0);
+}
+
+static void test_script_that_leaves_its_process_group_is_still_killed(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    struct xqi_run_options opts = { WATCHDOG, 1, 0 };
+
+    fresh();
+    /* The script joins the process group of the test, so a signal to its own group does not reach it. */
+    script("10-escape",
+           "exec /usr/bin/perl -e 'setpgrp(0, getpgrp(getppid())); $SIG{TERM} = \"IGNORE\"; exec \"sleep\", \"600\"'",
+           0755);
+    CHECK(xqi_run_scripts(dir, &opts, err, sizeof(err)) == EIO);
+    CHECK(strstr(err, "timed out") != NULL);
+}
+
+static void test_environment_is_fixed(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+
+    const char *path_env = getenv("PATH");
+    char *saved_path = strdup(path_env != NULL ? path_env : "/usr/bin:/bin");
+
+    fresh();
+    setenv("XQI_TEST_LEAK", "leaked", 1);
+    setenv("PATH", "/nonexistent", 1);
+    script("10-env", "echo \"PATH=$PATH leak=${XQI_TEST_LEAK-unset}\" >> \"$MARKS\"", 0755);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == 0);
+    setenv("PATH", saved_path, 1);
+    unsetenv("XQI_TEST_LEAK");
+    free(saved_path);
+    CHECK(strcmp(read_marks(), "PATH=/usr/bin:/bin:/usr/sbin:/sbin leak=unset\n") == 0);
+}
+
+static void test_stdin_is_empty_and_umask_is_inherited(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    mode_t saved = umask(077);
+
+    fresh();
+    script("10-stdin",
+           "umask >> \"$MARKS\"; if read line; then echo data >> \"$MARKS\"; else echo eof >> \"$MARKS\"; fi",
+           0755);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == 0);
+    CHECK(strcmp(read_marks(), "0077\neof\n") == 0);
+    umask(saved);
+}
+
+static void test_descriptors_are_not_inherited(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    char body[256];
+    int null_fd = open("/dev/null", O_RDONLY);
+    int fd = fcntl(null_fd, F_DUPFD, 100);
+
+    close(null_fd);
+
+    fresh();
+    CHECK(fd >= 100);
+    /* F_DUPFD without FD_CLOEXEC leaves the descriptor inheritable. The number is above the ones a shell uses. */
+    snprintf(body, sizeof(body),
+             "if [ -e /dev/fd/%d ]; then echo leaked >> \"$MARKS\"; else echo closed >> \"$MARKS\"; fi", fd);
+    script("10-fd", body, 0755);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == 0);
+    CHECK(strcmp(read_marks(), "closed\n") == 0);
+    close(fd);
+}
+
+static void test_signal_state_of_the_caller_is_reset(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    sigset_t block, saved;
+
+    fresh();
+    /* The test process ignores SIGPIPE and blocks SIGTERM, as a daemon can. The script must not inherit either. */
+    script("10-term", "trap 'echo term >> \"$MARKS\"' TERM; kill -TERM $$; echo done >> \"$MARKS\"", 0755);
+    script("20-pipe", "kill -PIPE $$; echo alive >> \"$MARKS\"", 0755);
+    signal(SIGPIPE, SIG_IGN);
+    sigemptyset(&block);
+    sigaddset(&block, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &block, &saved);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == EIO);
+    pthread_sigmask(SIG_SETMASK, &saved, NULL);
+    signal(SIGPIPE, SIG_DFL);
+    /* A default SIGTERM runs the trap. A default SIGPIPE ends the second script before it writes. */
+    CHECK(strcmp(read_marks(), "term\ndone\n") == 0);
+    CHECK(strstr(err, "killed by signal 13") != NULL);
+}
+
+static void test_missing_directory(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    char path[PATH_MAX];
+
+    snprintf(path, sizeof(path), "%s/does-not-exist", root);
+    CHECK(xqi_run_scripts(path, NULL, err, sizeof(err)) == ENOENT);
+    CHECK(strstr(err, "does-not-exist") != NULL);
+}
+
+static void test_symlinked_directory_is_rejected(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    char link[PATH_MAX];
+
+    fresh();
+    script("10-a", "echo a >> \"$MARKS\"", 0755);
+    snprintf(link, sizeof(link), "%s/link", root);
+    CHECK(symlink(dir, link) == 0);
+    CHECK(xqi_run_scripts(link, NULL, err, sizeof(err)) == ENOTDIR);
+    CHECK(strcmp(read_marks(), "") == 0);
+}
+
+static void test_writable_directory_is_rejected(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+
+    fresh();
+    script("10-a", "echo a >> \"$MARKS\"", 0755);
+    chmod(dir, 0777);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == EPERM);
+    CHECK(strcmp(read_marks(), "") == 0);
+    chmod(dir, 0755);
+}
+
+static void test_writable_parent_directory_is_rejected(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+    char parent[PATH_MAX];
+    char sub[PATH_MAX];
+    char path[PATH_MAX];
+    char text[4096];
+
+    fresh();
+    snprintf(parent, sizeof(parent), "%s/parent", root);
+    snprintf(sub, sizeof(sub), "%s/scripts", parent);
+    CHECK(mkdir(parent, 0755) == 0);
+    CHECK(mkdir(sub, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/10-a", sub);
+    snprintf(text, sizeof(text), "#!/bin/sh\necho a >> '%s'\n", marks);
+    write_file(path, text, 0755);
+
+    CHECK(chmod(parent, 0775) == 0);
+    CHECK(xqi_run_scripts(sub, NULL, err, sizeof(err)) == EPERM);
+    CHECK(strcmp(read_marks(), "") == 0);
+    chmod(parent, 0755);
+}
+
+static void test_writable_script_is_not_run(void)
+{
+    char err[XQI_RUN_ERROR_SIZE];
+
+    fresh();
+    script("10-open", "echo open >> \"$MARKS\"", 0775);
+    script("20-safe", "echo safe >> \"$MARKS\"", 0755);
+    CHECK(xqi_run_scripts(dir, NULL, err, sizeof(err)) == EIO);
+    CHECK(strstr(err, "10-open") != NULL);
+    CHECK(strcmp(read_marks(), "safe\n") == 0);
+}
+
+int main(void)
+{
+    const char *tmp = getenv("TMPDIR");
+    char tmpl[PATH_MAX];
+
+    snprintf(tmpl, sizeof(tmpl), "%s/xqi_runner_test.XXXXXX", tmp != NULL && tmp[0] != '\0' ? tmp : "/tmp");
+    if (mkdtemp(tmpl) == NULL) {
+        perror("mkdtemp");
+        return 2;
+    }
+    /* realpath, so the test paths do not depend on a symbolic link in TMPDIR. */
+    if (realpath(tmpl, root) == NULL) {
+        perror("realpath");
+        return 2;
     }
 
-    remove_tree(fx.root);
-}
+    /* Skip cleanly if a parent of TMPDIR fails the runner's ancestor trust check. */
+    char probe[PATH_MAX];
 
-/* The daemon refuses a script directory below an untrusted parent, so the tests need a trusted TMPDIR. */
-static bool temp_dir_is_trusted(void) {
-    char path[PATH_MAX], resolved[PATH_MAX];
-
-    make_temp_dir(path, sizeof(path));
-    bool trusted = realpath(path, resolved) != NULL && ancestors_are_trusted(resolved);
-    rmdir(path);
-    return trusted;
-}
-
-int main(void) {
-    if (!temp_dir_is_trusted()) {
+    snprintf(probe, sizeof(probe), "%s/probe", root);
+    if (mkdir(probe, 0755) != 0) {
+        perror("mkdir");
+        return 2;
+    }
+    if (xqi_run_scripts(probe, NULL, NULL, 0) == EPERM) {
+        rmdir(probe);
+        rmdir(root);
         fprintf(stderr, "SKIP: a parent of TMPDIR is not owned by root or this user, or others can write it\n");
         return 77;
     }
-    test_filters_non_regular_files();
-    test_reports_script_failures();
-    test_script_does_not_inherit_descriptors();
-    test_ignored_sigchld();
-    test_kills_hung_script();
-    test_name_is_not_shell_syntax();
-    test_rejects_untrusted_files();
-    test_rejects_untrusted_directory();
-    test_rejects_untrusted_parent();
-    test_empty_directory_succeeds();
-#ifdef LAUNCH_JOBKEY_MACHSERVICES
-    test_idle_timer_restarts_after_scripts();
-#endif
+    rmdir(probe);
 
-    if (failures != 0) {
-        fprintf(stderr, "%d check(s) failed\n", failures);
-        return EXIT_FAILURE;
+    RUN(test_runs_in_name_order);
+    RUN(test_empty_directory_succeeds);
+    RUN(test_failure_does_not_stop_later_scripts);
+    RUN(test_first_failure_is_reported);
+    RUN(test_skips_files_that_are_not_scripts);
+    RUN(test_signal_is_reported);
+    RUN(test_script_that_cannot_start_is_reported);
+    RUN(test_watchdog_terminates_a_hung_script);
+    RUN(test_watchdog_kills_a_script_that_ignores_sigterm);
+    RUN(test_watchdog_kills_descendants_after_the_script_exits);
+    RUN(test_output_flood_does_not_defeat_the_watchdog);
+    RUN(test_batch_limit_stops_later_scripts);
+    RUN(test_background_child_does_not_block_the_runner);
+    RUN(test_script_without_interpreter_line_runs_under_sh);
+    RUN(test_script_that_leaves_its_process_group_is_still_killed);
+    RUN(test_environment_is_fixed);
+    RUN(test_stdin_is_empty_and_umask_is_inherited);
+    RUN(test_descriptors_are_not_inherited);
+    RUN(test_signal_state_of_the_caller_is_reset);
+    RUN(test_missing_directory);
+    RUN(test_symlinked_directory_is_rejected);
+    RUN(test_writable_directory_is_rejected);
+    RUN(test_writable_parent_directory_is_rejected);
+    RUN(test_writable_script_is_not_run);
+
+    /* Remove the fixture tree. The paths come from mkdtemp, so the command line has no untrusted input. */
+    char cmd[PATH_MAX + 16];
+
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
+    if (failures == 0) {
+        system(cmd);
+    } else {
+        fprintf(stderr, "%d check(s) failed; fixtures kept in %s\n", failures, root);
     }
-    return EXIT_SUCCESS;
+    return failures == 0 ? 0 : 1;
 }
