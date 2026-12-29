@@ -25,10 +25,13 @@ shift 2
 # Allow XCOMM to be preceded by whitespace and provide a means of generating
 # output lines with trailing backslashes.
 # Allow XHASH to always be substituted, even in cases where XCOMM isn't.
-"$@" "${INPUT}" | sed \
+TMP=$(mktemp)
+trap 'rm -f "${TMP}"' EXIT INT TERM HUP
+"$@" "${INPUT}" > "${TMP}"
+sed \
 	-e '/^\#  *[0-9][0-9]*  *.*$/d' \
 	-e '/^\#line  *[0-9][0-9]*  *.*$/d' \
 	-e '/^[ 	]*XCOMM$/s/XCOMM/\#/' \
 	-e '/^[ 	]*XCOMM[^a-zA-Z0-9_]/s/XCOMM/\#/' \
 	-e '/^[ 	]*XHASH/s/XHASH/\#/' \
-	-e '/\@\@$/s/\@\@$/\\/' > "${OUTPUT}"
+	-e '/\@\@$/s/\@\@$/\\/' < "${TMP}" > "${OUTPUT}"

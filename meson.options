@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+
+option(
+    'bundle-id-prefix',
+    type: 'string',
+    value: 'org.x',
+    description: 'Prefix for launchd and bundle identifiers',
+)
+option(
+    'launchagents-xserver',
+    type: 'string',
+    description: 'Path to the X server passed to startx for apps without XQuartzInitProtocol',
+)
+option(
+    'launchagents-dir',
+    type: 'string',
+    value: '/Library/LaunchAgents',
+    description: 'Path to launchd\'s LaunchAgents directory',
+)
+option(
+    'launchdaemons-dir',
+    type: 'string',
+    value: '/Library/LaunchDaemons',
+    description: 'Path to launchd\'s LaunchDaemons directory',
+)
+option(
+    'xinitdir',
+    type: 'string',
+    description: 'Directory for xinit scripts and privileged_startx.d. Default: <prefix>/<sysconfdir>/X11/xinit',
+)

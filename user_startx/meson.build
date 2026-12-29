@@ -14,7 +14,6 @@ executable(
 
 cpp_files_flags = [
   f'-D__libexecdir__=@launchd_libexecdir@',
-  f'-D__xinitrcdir__=@xinitdir@',
   f'-D__bindir__=@bindir@',
   f'-DBUNDLE_ID_PREFIX=@bundleidprefix@',
 ]
