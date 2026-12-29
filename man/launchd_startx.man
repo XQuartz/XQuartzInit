@@ -1,0 +1,75 @@
+.\" SPDX-License-Identifier: MIT
+.TH LAUNCHD_STARTX __appmansuffix__ __xorgversion__
+.SH NAME
+launchd_startx \- launch the X11 app and hand it the launchd DISPLAY socket
+.SH SYNOPSIS
+.B launchd_startx
+.RI [ program
+.RI [ args ...]]
+.SH DESCRIPTION
+.I launchd_startx
+is the program run by the
+.I XQuartzInit
+LaunchAgent.
+launchd starts it when a client connects to the
+.B DISPLAY
+socket or when an app checks in on its Mach service.
+It ignores its arguments, except in the legacy startup flow described below.
+.PP
+.I launchd_startx
+launches the configured app via LaunchServices.
+If the app is already running, it does not launch a new instance.
+If the launch fails, it waits up to 10 seconds for a check-in; if none arrives, it logs the error and exits with a
+non-zero status.
+If LaunchServices reports that a launch started but never reports the final result, and no check-in arrives within 30
+seconds, it logs a timeout and exits with a non-zero status.
+If the launch succeeds and the app exits without checking in, the job exits as well.
+.PP
+The app checks in over XPC on the Mach service
+.I <prefix>.startx
+and receives the listening
+.B DISPLAY
+socket.
+.I launchd_startx
+keeps its own copy of the socket for the holder's lifetime so the holder can request it again if a reply is lost.
+Any other process that checks in receives an error.
+The job exits when the socket holder exits, allowing launchd to watch the socket again and start
+.I launchd_startx
+for the next client.
+.PP
+If no app is found, or if the app's
+.B Info.plist
+does not set the integer key
+.B XQuartzInitProtocol
+to 1 or higher,
+.I launchd_startx
+runs the program named in the LaunchAgent plist (the first argument, normally
+.IR startx )
+with its remaining arguments, waits for it, and returns its exit status.
+This preserves the startup behavior of XQuartz 2.8.
+.SH PREFERENCES
+If
+.B $X11_PREFS_DOMAIN
+is set and non-empty,
+.I launchd_startx
+reads preferences from that domain.
+Otherwise, it reads from the build-time default app domain (the meson option
+.BR launchd\-app\-bundle\-id ,
+or the bundle identifier prefix followed by
+.BR .X11 ).
+.TP
+.B launcher_app_path
+Path to the app bundle to launch.
+When set, this overrides
+.BR launcher_bundle_identifier ,
+even if the path is not a valid application bundle.
+.TP
+.B launcher_bundle_identifier
+Bundle identifier of the app to launch.
+The build sets the default via the meson option
+.BR launchd\-app\-bundle\-id ,
+falling back to the bundle identifier prefix followed by
+.BR .X11 .
+.SH SEE ALSO
+.BR startx (__appmansuffix__),
+.BR xinit (__appmansuffix__)

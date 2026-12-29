@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT
+
+module XQuartzInit {
+    requires objc
+    header "XQuartzInit/XQuartzInit.h"
+    link "XQuartzInit"
+    export *
+}

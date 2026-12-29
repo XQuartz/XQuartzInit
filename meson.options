@@ -4,7 +4,12 @@ option(
     'bundle-id-prefix',
     type: 'string',
     value: 'org.x',
-    description: 'Prefix for launchd and bundle identifiers',
+    description: 'Prefix for launchd jobs and bundle identifiers',
+)
+option(
+    'launchd-app-bundle-id',
+    type: 'string',
+    description: 'Default app bundle identifier launched by launchd_startx. Default: <bundle-id-prefix>.X11',
 )
 option(
     'launchagents-xserver',
