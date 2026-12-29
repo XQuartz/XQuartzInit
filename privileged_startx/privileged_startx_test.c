@@ -13,12 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
-extern const char *script_dir;
-extern kern_return_t do_privileged_startx(mach_port_t test_port);
-
-extern bool ancestors_are_trusted(const char *resolved);
+#include "server.h"
 
 static int failures;
 
@@ -312,6 +310,28 @@ static void test_empty_directory_succeeds(void) {
     remove_tree(fx.root);
 }
 
+#ifdef LAUNCH_JOBKEY_MACHSERVICES
+/* The idle timer restarts when a request ends, so a long script does not count as idle time. */
+static void test_idle_timer_restarts_after_scripts(void) {
+    struct fixture fx;
+    fixture_init(&fx);
+
+    write_file(fx.scripts, "10-slow", "#!/bin/sh\nsleep 1\n", 0755);
+
+    uint64_t before = idle_clock_ns();
+    kern_return_t kr = fixture_run(&fx);
+    CHECK(kr == KERN_SUCCESS, "slow script failed (kr=%d)", kr);
+
+    /* The script ran for at least one second, so only a stamp taken after it ends is one second past `before`. */
+    uint64_t lastmsg = atomic_load(&idle_globals.lastmsg);
+    CHECK(lastmsg >= before + 1000000000ull,
+          "idle timer was not restarted after the script (before=%llu, lastmsg=%llu)", (unsigned long long)before,
+          (unsigned long long)lastmsg);
+
+    remove_tree(fx.root);
+}
+#endif
+
 /* The daemon refuses a script directory below an untrusted parent, so the tests need a trusted TMPDIR. */
 static bool temp_dir_is_trusted(void) {
     char path[PATH_MAX], resolved[PATH_MAX];
@@ -336,6 +356,9 @@ int main(void) {
     test_rejects_untrusted_directory();
     test_rejects_untrusted_parent();
     test_empty_directory_succeeds();
+#ifdef LAUNCH_JOBKEY_MACHSERVICES
+    test_idle_timer_restarts_after_scripts();
+#endif
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
