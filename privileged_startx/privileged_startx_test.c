@@ -302,6 +302,16 @@ static void test_rejects_untrusted_parent(void) {
     remove_tree(fx.root);
 }
 
+static void test_empty_directory_succeeds(void) {
+    struct fixture fx;
+    fixture_init(&fx);
+
+    kern_return_t kr = fixture_run(&fx);
+    CHECK(kr == KERN_SUCCESS, "empty script directory must not fail the request (kr=%d)", kr);
+
+    remove_tree(fx.root);
+}
+
 /* The daemon refuses a script directory below an untrusted parent, so the tests need a trusted TMPDIR. */
 static bool temp_dir_is_trusted(void) {
     char path[PATH_MAX], resolved[PATH_MAX];
@@ -325,6 +335,7 @@ int main(void) {
     test_rejects_untrusted_files();
     test_rejects_untrusted_directory();
     test_rejects_untrusted_parent();
+    test_empty_directory_succeeds();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);

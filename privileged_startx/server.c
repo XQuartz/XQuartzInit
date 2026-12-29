@@ -406,12 +406,17 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
         return KERN_FAILURE;
     }
 
-    /* Get a list of the files in this directory */
+    /* Get a list of the files in this directory. fts_children() leaves errno at 0 for an empty directory. */
+    errno = 0;
     ftsent = fts_children(ftsp, 0);
     if(!ftsent) {
-        xqi_log_error("do_privileged_startx: fts_children(): %s", strerror(errno));
+        kern_return_t result = KERN_SUCCESS;
+        if(errno != 0) {
+            xqi_log_error("do_privileged_startx: fts_children(): %s", strerror(errno));
+            result = KERN_FAILURE;
+        }
         fts_close(ftsp);
-        return KERN_FAILURE;
+        return result;
     }
 
     /* Iterate over these files in alphabetical order */
