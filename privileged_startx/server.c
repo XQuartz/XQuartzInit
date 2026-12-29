@@ -221,6 +221,11 @@ static int ftscmp(const FTSENT **a, const FTSENT **b) {
 
 extern char **environ;
 
+/* The daemon runs scripts with its own privileges, so only its own user may own or write them. */
+static bool is_trusted(const struct stat *st) {
+    return st->st_uid == geteuid() && !(st->st_mode & (S_IWGRP | S_IWOTH));
+}
+
 /* Runs one script directly, without a shell, so its file name cannot be parsed as shell syntax. */
 static bool run_script(const char *path) {
     posix_spawn_file_actions_t actions;
@@ -291,16 +296,82 @@ static bool run_script(const char *path) {
     return true;
 }
 
+/* A parent directory may belong to root or this user. Others may write it only with the sticky bit set. */
+static bool is_trusted_ancestor(const struct stat *st) {
+    if(st->st_uid != 0 && st->st_uid != geteuid()) {
+        return false;
+    }
+    return !(st->st_mode & (S_IWGRP | S_IWOTH)) || (st->st_mode & S_ISVTX);
+}
+
+/* Another user who can rename a parent directory can replace the script directory. */
+bool ancestors_are_trusted(const char *resolved) {
+    char path[PATH_MAX];
+    struct stat st;
+
+    strlcpy(path, resolved, sizeof(path));
+    char *slash;
+    while((slash = strrchr(path, '/')) != NULL && slash != path) {
+        *slash = '\0';
+        if(stat(path, &st) != 0 || !is_trusted_ancestor(&st)) {
+            xqi_log_error("do_privileged_startx: %s: parent directory is not trusted", path);
+            return false;
+        }
+    }
+
+    if(stat("/", &st) != 0 || !is_trusted_ancestor(&st)) {
+        xqi_log_error("do_privileged_startx: /: not trusted");
+        return false;
+    }
+    return true;
+}
+
+/* Later steps use the resolved path, so a symlink in a parent cannot be re-pointed after the checks. */
+static bool resolve_script_dir(char *resolved) {
+    char given[PATH_MAX];
+    struct stat st;
+
+    size_t len = strlcpy(given, script_dir, sizeof(given));
+    if(len >= sizeof(given)) {
+        xqi_log_error("do_privileged_startx: script directory path too long");
+        return false;
+    }
+
+    /* A trailing slash would make lstat() follow a symlink. */
+    while(len > 1 && given[len - 1] == '/') {
+        given[--len] = '\0';
+    }
+    if(lstat(given, &st) != 0) {
+        xqi_log_error("do_privileged_startx: %s: %s", given, strerror(errno));
+        return false;
+    }
+    if(S_ISLNK(st.st_mode)) {
+        xqi_log_error("do_privileged_startx: %s: is a symbolic link", given);
+        return false;
+    }
+    if(realpath(given, resolved) == NULL) {
+        xqi_log_error("do_privileged_startx: realpath(%s): %s", given, strerror(errno));
+        return false;
+    }
+    return ancestors_are_trusted(resolved);
+}
+
 kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))) {
     kern_return_t retval = KERN_SUCCESS;
-
-    /* With SIGCHLD ignored, waitpid() cannot return the exit status of a script. */
-    signal(SIGCHLD, SIG_DFL);
+    char resolved[PATH_MAX];
     char fn_buf[PATH_MAX];
     FTS *ftsp;
     FTSENT *ftsent;
+    FTSENT *root;
 
-    const char * path_argv[2] = {script_dir, NULL};
+    /* With SIGCHLD ignored, waitpid() cannot return the exit status of a script. */
+    signal(SIGCHLD, SIG_DFL);
+
+    if(!resolve_script_dir(resolved)) {
+        return KERN_FAILURE;
+    }
+
+    const char * path_argv[2] = {resolved, NULL};
 
 #ifdef LAUNCH_JOBKEY_MACHSERVICES
     /* Store that we were called, so the idle timer will reset */
@@ -310,15 +381,27 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
     /* script_dir contains a set of files to run with root privs when X11 starts */
     ftsp = fts_open((char * const *)path_argv, FTS_PHYSICAL, ftscmp);
     if(!ftsp) {
-        xqi_log_error("do_privileged_startx: fts_open(%s): %s",
-                      script_dir, strerror(errno));
+        xqi_log_error("do_privileged_startx: fts_open(%s): %s", resolved, strerror(errno));
         return KERN_FAILURE;
     }
 
     /* Grab our dir */
-    ftsent = fts_read(ftsp);
-    if(!ftsent) {
+    root = fts_read(ftsp);
+    if(!root) {
         xqi_log_error("do_privileged_startx: fts_read(): %s", strerror(errno));
+        fts_close(ftsp);
+        return KERN_FAILURE;
+    }
+
+    if(root->fts_info == FTS_NS || root->fts_info == FTS_ERR || root->fts_info == FTS_DNR) {
+        xqi_log_error("do_privileged_startx: %s: %s", resolved, strerror(root->fts_errno));
+        fts_close(ftsp);
+        return KERN_FAILURE;
+    }
+
+    /* Other users must not be able to add or replace scripts after the checks. */
+    if(root->fts_info != FTS_D || !is_trusted(root->fts_statp)) {
+        xqi_log_error("do_privileged_startx: %s: not a directory owned and writable only by this user", resolved);
         fts_close(ftsp);
         return KERN_FAILURE;
     }
@@ -343,7 +426,14 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
             continue;
         }
 
-        int len = snprintf(fn_buf, sizeof(fn_buf), "%s/%s", script_dir, ftsent->fts_name);
+        if(!is_trusted(ftsent->fts_statp)) {
+            xqi_log_error("do_privileged_startx: %s: skipped, not owned and writable only by this user",
+                          ftsent->fts_name);
+            retval = KERN_FAILURE;
+            continue;
+        }
+
+        int len = snprintf(fn_buf, sizeof(fn_buf), "%s/%s", resolved, ftsent->fts_name);
         if(len < 0 || (size_t)len >= sizeof(fn_buf)) {
             xqi_log_error("do_privileged_startx: %s: path too long", ftsent->fts_name);
             retval = KERN_FAILURE;

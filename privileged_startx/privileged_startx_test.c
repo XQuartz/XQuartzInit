@@ -18,6 +18,8 @@
 extern const char *script_dir;
 extern kern_return_t do_privileged_startx(mach_port_t test_port);
 
+extern bool ancestors_are_trusted(const char *resolved);
+
 static int failures;
 
 #define CHECK(cond, ...) \
@@ -66,6 +68,12 @@ static bool marker_exists(const char *marker_dir, const char *marker) {
     struct stat st;
     snprintf(path, sizeof(path), "%s/%s", marker_dir, marker);
     return lstat(path, &st) == 0;
+}
+
+static bool remove_marker(const char *marker_dir, const char *marker) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", marker_dir, marker);
+    return unlink(path) == 0;
 }
 
 static int remove_entry(const char *path, const struct stat *st __attribute__((unused)),
@@ -211,12 +219,112 @@ static void test_ignored_sigchld(void) {
     remove_tree(fx.root);
 }
 
+/* The daemon refuses scripts and script directories that other users can write. */
+static void test_rejects_untrusted_files(void) {
+    struct fixture fx;
+    fixture_init(&fx);
+
+    write_marker_script(fx.scripts, "10-group-writable", fx.markers, "group-writable", 0, 0775);
+    write_marker_script(fx.scripts, "20-world-writable", fx.markers, "world-writable", 0, 0757);
+    write_marker_script(fx.scripts, "30-trusted", fx.markers, "trusted", 0, 0755);
+
+    kern_return_t kr = fixture_run(&fx);
+    CHECK(kr == KERN_FAILURE, "untrusted scripts must fail the request (kr=%d)", kr);
+    CHECK(!marker_exists(fx.markers, "group-writable"), "group-writable script ran");
+    CHECK(!marker_exists(fx.markers, "world-writable"), "world-writable script ran");
+    CHECK(marker_exists(fx.markers, "trusted"), "trusted script did not run");
+
+    remove_tree(fx.root);
+}
+
+static void test_rejects_untrusted_directory(void) {
+    struct fixture fx;
+    fixture_init(&fx);
+
+    write_marker_script(fx.scripts, "10-script", fx.markers, "script", 0, 0755);
+    CHECK(chmod(fx.scripts, 0775) == 0, "chmod: %s", strerror(errno));
+
+    kern_return_t kr = fixture_run(&fx);
+    CHECK(kr == KERN_FAILURE, "group-writable script directory must fail the request (kr=%d)", kr);
+    CHECK(!marker_exists(fx.markers, "script"), "script in a group-writable directory ran");
+
+    /* A missing directory fails the request. */
+    char missing[PATH_MAX];
+    snprintf(missing, sizeof(missing), "%s/missing", fx.root);
+    script_dir = missing;
+    kr = do_privileged_startx(MACH_PORT_NULL);
+    CHECK(kr == KERN_FAILURE, "missing script directory must fail the request (kr=%d)", kr);
+
+    /* A symlink in place of the directory is not followed. */
+    CHECK(chmod(fx.scripts, 0755) == 0, "chmod: %s", strerror(errno));
+    char link_path[PATH_MAX];
+    snprintf(link_path, sizeof(link_path), "%s/scripts-link", fx.root);
+    CHECK(symlink(fx.scripts, link_path) == 0, "symlink: %s", strerror(errno));
+    script_dir = link_path;
+    kr = do_privileged_startx(MACH_PORT_NULL);
+    CHECK(kr == KERN_FAILURE, "symlinked script directory must fail the request (kr=%d)", kr);
+    CHECK(!marker_exists(fx.markers, "script"), "script behind a symlinked directory ran");
+
+    /* A trailing slash does not hide the symlink. */
+    char slashed[PATH_MAX];
+    snprintf(slashed, sizeof(slashed), "%s/", link_path);
+    script_dir = slashed;
+    kr = do_privileged_startx(MACH_PORT_NULL);
+    CHECK(kr == KERN_FAILURE, "symlinked script directory with a trailing slash must fail the request (kr=%d)", kr);
+    CHECK(!marker_exists(fx.markers, "script"), "script behind a symlinked directory with a trailing slash ran");
+
+    remove_tree(fx.root);
+}
+
+/* The daemon refuses a script directory below a parent that other users can write. */
+static void test_rejects_untrusted_parent(void) {
+    struct fixture fx;
+    fixture_init(&fx);
+
+    char parent[PATH_MAX], scripts[PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s/parent", fx.root);
+    snprintf(scripts, sizeof(scripts), "%s/scripts", parent);
+    CHECK(mkdir(parent, 0755) == 0, "mkdir: %s", strerror(errno));
+    CHECK(mkdir(scripts, 0755) == 0, "mkdir: %s", strerror(errno));
+    write_marker_script(scripts, "10-script", fx.markers, "script", 0, 0755);
+
+    script_dir = scripts;
+    kern_return_t kr = do_privileged_startx(MACH_PORT_NULL);
+    CHECK(kr == KERN_SUCCESS, "script below a trusted parent failed (kr=%d)", kr);
+    CHECK(marker_exists(fx.markers, "script"), "script below a trusted parent did not run");
+
+    CHECK(chmod(parent, 0775) == 0, "chmod: %s", strerror(errno));
+    CHECK(remove_marker(fx.markers, "script"), "could not reset the marker");
+    kr = do_privileged_startx(MACH_PORT_NULL);
+    CHECK(kr == KERN_FAILURE, "script below a group-writable parent must fail the request (kr=%d)", kr);
+    CHECK(!marker_exists(fx.markers, "script"), "script below a group-writable parent ran");
+
+    remove_tree(fx.root);
+}
+
+/* The daemon refuses a script directory below an untrusted parent, so the tests need a trusted TMPDIR. */
+static bool temp_dir_is_trusted(void) {
+    char path[PATH_MAX], resolved[PATH_MAX];
+
+    make_temp_dir(path, sizeof(path));
+    bool trusted = realpath(path, resolved) != NULL && ancestors_are_trusted(resolved);
+    rmdir(path);
+    return trusted;
+}
+
 int main(void) {
+    if (!temp_dir_is_trusted()) {
+        fprintf(stderr, "SKIP: a parent of TMPDIR is not owned by root or this user, or others can write it\n");
+        return 77;
+    }
     test_filters_non_regular_files();
     test_reports_script_failures();
     test_script_does_not_inherit_descriptors();
     test_ignored_sigchld();
     test_name_is_not_shell_syntax();
+    test_rejects_untrusted_files();
+    test_rejects_untrusted_directory();
+    test_rejects_untrusted_parent();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
