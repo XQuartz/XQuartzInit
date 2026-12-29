@@ -258,23 +258,27 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
     strcat(fn_buf, "/");
     s = strrchr(fn_buf, 0);
 
-    /* Itterate over these files in alphabetical order */
+    /* Iterate over these files in alphabetical order */
     for(; ftsent; ftsent = ftsent->fts_link) {
-        /* We only source regular files that are executable */
-        /* Note: This assumes we own them, which should always be the case */
-        if((ftsent->fts_statp->st_mode & S_IFREG) &&
-           (ftsent->fts_statp->st_mode & S_IXUSR)) {
+        /* This daemon runs as root. It must not follow symlinks or run special files. */
+        if(!S_ISREG(ftsent->fts_statp->st_mode)) {
+            xqi_log_debug("do_privileged_startx: %s: skipped, not a regular file", ftsent->fts_name);
+            continue;
+        }
+        if(!(ftsent->fts_statp->st_mode & S_IXUSR)) {
+            xqi_log_debug("do_privileged_startx: %s: skipped, not executable", ftsent->fts_name);
+            continue;
+        }
 
-            /* Complete the full path filename in fn_buf */
-            strcpy(s, ftsent->fts_name);
+        /* Complete the full path filename in fn_buf */
+        strcpy(s, ftsent->fts_name);
 
-            /* Run it */
-            error_code = system(fn_buf);
-            if(error_code != 0) {
-                xqi_log_error("do_privileged_startx: %s: exited with status %d",
-                              fn_buf, error_code);
-                retval = KERN_FAILURE;
-            }
+        /* Run it */
+        error_code = system(fn_buf);
+        if(error_code != 0) {
+            xqi_log_error("do_privileged_startx: %s: exited with status %d",
+                          fn_buf, error_code);
+            retval = KERN_FAILURE;
         }
     }
 

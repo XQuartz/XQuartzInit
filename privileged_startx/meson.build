@@ -47,6 +47,24 @@ executable(
   install_dir: get_option('libexecdir'),
 )
 
+test(
+  'privileged_startx',
+  executable(
+    'privileged_startx_test',
+    [
+      config_h,
+      'privileged_startx_test.c',
+      'server.c',
+      privileged_startx_mig[1],  # privileged_startxServer.c
+      privileged_startx_mig[3],  # privileged_startxUser.c
+    ],
+    include_directories: [top_inc, common_inc, include_directories('.', '..')],
+    link_with: xqi_log,
+    sources: [privileged_startx_mig[0], privileged_startx_mig[2]],
+  ),
+  timeout: 120,
+)
+
 cpp_files_flags = [
   f'-D__libexecdir__=@launchd_libexecdir@',
   f'-DXINITDIR=@xinitdir@',
