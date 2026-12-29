@@ -45,7 +45,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -54,6 +53,7 @@
 
 #include "privileged_startx.h"
 #include "privileged_startxServer.h"
+#include "server.h"
 
 union MaxMsgSize {
     union __RequestUnion__privileged_startx_subsystem req;
@@ -66,12 +66,6 @@ static void* idle_thread(void* param __attribute__((unused)));
 /* globals to trigger idle exit */
 #define DEFAULT_IDLE_TIMEOUT 60 /* 60 second timeout, then the server exits */
 
-struct idle_globals {
-	mach_port_t      mp;
-	long    timeout;
-	struct timeval   lastmsg;
-};
-
 struct idle_globals idle_globals;
 
 #ifndef SCRIPTDIR
@@ -80,6 +74,21 @@ struct idle_globals idle_globals;
 
 /* Default script dir */
 const char *script_dir = SCRIPTDIR;
+
+uint64_t idle_clock_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC);
+}
+
+static void idle_touch(void) {
+    atomic_store(&idle_globals.lastmsg, idle_clock_ns());
+}
+
+static long idle_seconds(void) {
+    /* Read lastmsg first. A stamp that lands after the read cannot be newer than the clock read that follows it. */
+    uint64_t last = atomic_load(&idle_globals.lastmsg);
+    uint64_t now = idle_clock_ns();
+    return (long)((now - last) / NSEC_PER_SEC);
+}
 
 int server_main(const char *dir) {
     mach_msg_size_t mxmsgsz = sizeof(union MaxMsgSize) + MAX_TRAILER_SIZE;
@@ -159,7 +168,7 @@ int server_main(const char *dir) {
     pthread_t thread;
     idle_globals.mp = mp;
     idle_globals.timeout = idle_timeout;
-    gettimeofday(&idle_globals.lastmsg, NULL);
+    idle_touch();
     pthread_create(&thread, NULL, &idle_thread, NULL);
 
     /* Main event loop */
@@ -313,7 +322,7 @@ static bool resolve_script_dir(char *resolved) {
     return ancestors_are_trusted(resolved);
 }
 
-kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))) {
+static kern_return_t run_scripts(void) {
     kern_return_t retval = KERN_SUCCESS;
     char resolved[PATH_MAX];
     char fn_buf[PATH_MAX];
@@ -329,9 +338,6 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
     }
 
     const char * path_argv[2] = {resolved, NULL};
-
-    /* Store that we were called, so the idle timer will reset */
-    gettimeofday(&idle_globals.lastmsg, NULL);
 
     /* script_dir contains a set of files to run with root privs when X11 starts */
     ftsp = fts_open((char * const *)path_argv, FTS_PHYSICAL, ftscmp);
@@ -409,12 +415,18 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
     return retval;
 }
 
-kern_return_t do_idle_exit(mach_port_t test_port __attribute__((unused))) {
-    struct timeval now;
-    gettimeofday(&now, NULL);
+kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))) {
+    /* The idle timer must measure time since the request ended. Scripts can run longer than the timeout. */
+    idle_touch();
 
-    long delta = now.tv_sec - idle_globals.lastmsg.tv_sec;
-    if (delta >= idle_globals.timeout) {
+    kern_return_t retval = run_scripts();
+
+    idle_touch();
+    return retval;
+}
+
+kern_return_t do_idle_exit(mach_port_t test_port __attribute__((unused))) {
+    if (idle_seconds() >= idle_globals.timeout) {
         exit(EXIT_SUCCESS);
     }
 
@@ -423,9 +435,7 @@ kern_return_t do_idle_exit(mach_port_t test_port __attribute__((unused))) {
 
 static void *idle_thread(void* param __attribute__((unused))) {
     for(;;) {
-        struct timeval now;
-        gettimeofday(&now, NULL);
-        long delta = (now.tv_sec - idle_globals.lastmsg.tv_sec);
+        long delta = idle_seconds();
         if (delta < idle_globals.timeout) {
             /* sleep for remainder of timeout */
             sleep(idle_globals.timeout - delta);
