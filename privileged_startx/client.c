@@ -51,7 +51,7 @@ int client_main(void) {
 #if MAC_OS_X_VERSION_MIN_REQUIRED >= 1050
         fprintf(stderr, "privileged_startx: bootstrap_look_up(%s): %s\n", BOOTSTRAP_NAME, bootstrap_strerror(kr));
 #else
-        fprintf(stderr, "privileged_startx: bootstrap_look_up(%s): %ul\n", BOOTSTRAP_NAME, (unsigned long)kr);
+        fprintf(stderr, "privileged_startx: bootstrap_look_up(%s): %lu\n", BOOTSTRAP_NAME, (unsigned long)kr);
 #endif
         exit(EXIT_FAILURE);
     }
