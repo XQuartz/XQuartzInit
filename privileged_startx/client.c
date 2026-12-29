@@ -30,37 +30,155 @@
 # include "config.h"
 #endif
 
-#include <mach/mach.h>
-#include <mach/mach_error.h>
-#include <servers/bootstrap.h>
-#include <unistd.h>
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdbool.h>
+#include <string.h>
+#include <unistd.h>
+#include <xpc/xpc.h>
 
-#include <AvailabilityMacros.h>
+#include "priv_server.h"
+#include "runner.h"
+#include "xqi_privileged.h"
 
-#include "privileged_startx.h"
+/*
+ * A request may wait for an active batch plus its own batch, each bounded by XQI_BATCH_SECONDS + kill grace, with a
+ * 1 s minimum interval between starts.
+ */
+#define RUN_TIMEOUT_SECONDS (2 * (XQI_BATCH_SECONDS + XQI_SCRIPT_KILL_GRACE_SECONDS) + 60)
 
-int client_main(void) {
-    kern_return_t kr;
-    mach_port_t mp;
+/* An older MIG daemon never answers XPC, so ping distinguishes an old daemon from a busy one. */
+#define PING_TIMEOUT_SECONDS 10
 
-    kr = bootstrap_look_up(bootstrap_port, BOOTSTRAP_NAME, &mp);
-    if (kr != KERN_SUCCESS) {
-#if MAC_OS_X_VERSION_MIN_REQUIRED >= 1050
-        fprintf(stderr, "privileged_startx: bootstrap_look_up(%s): %s\n", BOOTSTRAP_NAME, bootstrap_strerror(kr));
-#else
-        fprintf(stderr, "privileged_startx: bootstrap_look_up(%s): %lu\n", BOOTSTRAP_NAME, (unsigned long)kr);
-#endif
-        exit(EXIT_FAILURE);
+/*
+ * A shutting-down daemon refuses requests until its running batch finishes and it exits, after which launchd starts a
+ * new instance. The retry count covers the job's ExitTimeOut.
+ */
+#define REFUSED_RETRIES (XQI_BATCH_SECONDS + XQI_SCRIPT_KILL_GRACE_SECONDS + XQI_EXIT_FLUSH_SECONDS + 60)
+
+enum outcome {
+    OUTCOME_OK,
+    OUTCOME_FAILED,      /* Daemon replied with an error or is not loaded. */
+    OUTCOME_UNREACHABLE, /* Connection interrupted; a daemon that just exited will be replaced on retry. */
+    OUTCOME_REFUSED,     /* Daemon is shutting down or busy; a later request may succeed. */
+    OUTCOME_TIMEOUT,
+};
+
+/*
+ * The reply block may fire after a timeout, so state, queue, connection, and semaphore are intentionally retained for
+ * the life of this short-lived client. Retries bound the total allocation.
+ */
+struct request_state {
+    dispatch_semaphore_t done;
+    enum outcome outcome;
+    char message[1024];
+};
+
+static enum outcome request_once(const char *op, unsigned timeout_seconds, char *message, size_t message_size)
+{
+    dispatch_queue_t queue = dispatch_queue_create("privileged_startx.client", DISPATCH_QUEUE_SERIAL);
+    struct request_state *state = calloc(1, sizeof(*state));
+
+    if (state == NULL) {
+        snprintf(message, message_size, "out of memory");
+        return OUTCOME_FAILED;
     }
+    state->done = dispatch_semaphore_create(0);
+    state->outcome = OUTCOME_FAILED;
 
-    kr = privileged_startx(mp);
-    if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "privileged_startx client: %s\n", mach_error_string(kr));
-        exit(EXIT_FAILURE);
+    xpc_connection_t connection = xpc_connection_create_mach_service(XQI_PRIVILEGED_SERVICE, queue, 0);
+
+    xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
+        (void)event;
+    });
+    xpc_connection_activate(connection);
+
+    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+
+    xpc_dictionary_set_int64(request, XQI_PRIVILEGED_KEY_VERSION, XQI_PRIVILEGED_PROTOCOL_VERSION);
+    xpc_dictionary_set_string(request, XQI_PRIVILEGED_KEY_OP, op);
+
+    xpc_connection_send_message_with_reply(connection, request, queue, ^(xpc_object_t reply) {
+        if (xpc_get_type(reply) == XPC_TYPE_ERROR) {
+            if (reply != XPC_ERROR_CONNECTION_INVALID) {
+                state->outcome = OUTCOME_UNREACHABLE;
+            }
+            snprintf(state->message, sizeof(state->message), "cannot reach %s: %s", XQI_PRIVILEGED_SERVICE,
+                     reply == XPC_ERROR_CONNECTION_INVALID ? "the daemon is not loaded"
+                                                           : "the connection to the daemon was interrupted");
+        } else if (xpc_get_type(reply) != XPC_TYPE_DICTIONARY) {
+            snprintf(state->message, sizeof(state->message), "unexpected reply from the daemon");
+        } else if (xpc_dictionary_get_int64(reply, XQI_PRIVILEGED_KEY_VERSION) == 0) {
+            snprintf(state->message, sizeof(state->message), "the daemon does not speak this protocol");
+        } else {
+            int64_t error = xpc_dictionary_get_int64(reply, XQI_PRIVILEGED_KEY_ERROR);
+            const char *text = xpc_dictionary_get_string(reply, XQI_PRIVILEGED_KEY_ERROR_MESSAGE);
+
+            if (error == 0) {
+                state->outcome = OUTCOME_OK;
+            } else {
+                if (error == ECANCELED || error == EAGAIN) {
+                    state->outcome = OUTCOME_REFUSED;
+                }
+                snprintf(state->message, sizeof(state->message), "%s", text != NULL ? text : strerror((int)error));
+            }
+        }
+        dispatch_semaphore_signal(state->done);
+    });
+    xpc_release(request);
+
+    dispatch_time_t limit = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_seconds * (int64_t)NSEC_PER_SEC);
+    enum outcome outcome;
+
+    if (dispatch_semaphore_wait(state->done, limit) != 0) {
+        snprintf(message, message_size, "no reply from daemon after %u seconds", timeout_seconds);
+        outcome = OUTCOME_TIMEOUT;
+    } else {
+        snprintf(message, message_size, "%s", state->message);
+        outcome = state->outcome;
     }
+    xpc_connection_cancel(connection);
+    return outcome;
+}
 
-    exit(EXIT_SUCCESS);
+static enum outcome request(const char *op, unsigned timeout_seconds, char *message, size_t message_size)
+{
+    enum outcome outcome = request_once(op, timeout_seconds, message, message_size);
+
+    /* Retry once immediately in case the daemon just exited and launchd needs to start a new one. */
+    if (outcome == OUTCOME_UNREACHABLE) {
+        outcome = request_once(op, timeout_seconds, message, message_size);
+    }
+    /* A shutting-down daemon may exit between retries, so keep retrying while interrupted. */
+    bool refused = outcome == OUTCOME_REFUSED;
+
+    for (int retries = 0; refused && retries < REFUSED_RETRIES; retries++) {
+        sleep(1);
+        outcome = request_once(op, timeout_seconds, message, message_size);
+        refused = outcome == OUTCOME_REFUSED || outcome == OUTCOME_UNREACHABLE;
+    }
+    return outcome;
+}
+
+int client_main(void)
+{
+    char message[1024] = "";
+    enum outcome outcome = request(XQI_PRIVILEGED_OP_PING, PING_TIMEOUT_SECONDS, message, sizeof(message));
+
+    if (outcome == OUTCOME_TIMEOUT) {
+        snprintf(message, sizeof(message),
+                 "no reply from %s: daemon may be outdated or unresponsive; reload its launchd job",
+                 XQI_PRIVILEGED_SERVICE);
+    }
+    if (outcome == OUTCOME_OK) {
+        outcome = request(XQI_PRIVILEGED_OP_RUN, RUN_TIMEOUT_SECONDS, message, sizeof(message));
+    }
+    if (outcome != OUTCOME_OK) {
+        fprintf(stderr, "privileged_startx: %s\n", message);
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
 }

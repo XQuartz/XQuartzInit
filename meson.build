@@ -50,8 +50,6 @@ add_project_arguments('-DHAVE_CONFIG_H', language: ['c', 'objc'])
 # Include both the source and build directories so the generated config.h is found.
 top_inc = include_directories('.')
 
-prog_mig = find_program('mig')
-
 # In meson, find_program('cpp') returns the C++ compiler, so specify /usr/bin/cpp directly. It needs neither -undef nor
 # -traditional for the plists and scripts here.
 rawcpp = '/usr/bin/cpp'

@@ -33,3 +33,11 @@ option(
     type: 'string',
     description: 'Directory for xinit scripts and privileged_startx.d. Default: <prefix>/<sysconfdir>/X11/xinit',
 )
+option(
+    'idle-timeout',
+    type: 'integer',
+    value: 120,
+    min: 1,
+    max: 86400,
+    description: 'Seconds without a request before the privileged_startx daemon exits',
+)
