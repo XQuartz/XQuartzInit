@@ -30,20 +30,25 @@
 # include "config.h"
 #endif
 
+#include <errno.h>
+#include <fcntl.h>
+#include <fts.h>
+#include <launch.h>
+#include <limits.h>
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <servers/bootstrap.h>
-#include <unistd.h>
-#include <stdio.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <fts.h>
-#include <limits.h>
-#include <stdlib.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
-#include <launch.h>
-#include <errno.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "xqi_log.h"
 
@@ -214,11 +219,84 @@ static int ftscmp(const FTSENT **a, const FTSENT **b) {
     return strcmp((**a).fts_name, (**b).fts_name);
 }
 
+extern char **environ;
+
+/* Runs one script directly, without a shell, so its file name cannot be parsed as shell syntax. */
+static bool run_script(const char *path) {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    sigset_t all_signals, no_signals;
+    char *const argv[] = {(char *)path, NULL};
+    pid_t pid;
+    int status;
+
+    int err = posix_spawn_file_actions_init(&actions);
+    if(err != 0) {
+        xqi_log_error("do_privileged_startx: %s: posix_spawn_file_actions_init(): %s", path, strerror(err));
+        return false;
+    }
+    err = posix_spawnattr_init(&attr);
+    if(err != 0) {
+        xqi_log_error("do_privileged_startx: %s: posix_spawnattr_init(): %s", path, strerror(err));
+        posix_spawn_file_actions_destroy(&actions);
+        return false;
+    }
+
+    /* The script starts with default signals, an empty signal mask, and only stdin, stdout and stderr open. */
+    sigfillset(&all_signals);
+    sigemptyset(&no_signals);
+    err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if(err == 0) {
+        err = posix_spawn_file_actions_addinherit_np(&actions, STDOUT_FILENO);
+    }
+    if(err == 0) {
+        err = posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
+    }
+    if(err == 0) {
+        err = posix_spawnattr_setsigdefault(&attr, &all_signals);
+    }
+    if(err == 0) {
+        err = posix_spawnattr_setsigmask(&attr, &no_signals);
+    }
+    if(err == 0) {
+        err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK |
+                                              POSIX_SPAWN_CLOEXEC_DEFAULT);
+    }
+    if(err == 0) {
+        err = posix_spawn(&pid, path, &actions, &attr, argv, environ);
+    }
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    if(err != 0) {
+        xqi_log_error("do_privileged_startx: %s: posix_spawn(): %s%s", path, strerror(err),
+                      err == ENOEXEC ? " (the script needs an interpreter line)" : "");
+        return false;
+    }
+
+    while(waitpid(pid, &status, 0) == -1) {
+        if(errno != EINTR) {
+            xqi_log_error("do_privileged_startx: %s: waitpid(): %s", path, strerror(errno));
+            return false;
+        }
+    }
+
+    if(WIFSIGNALED(status)) {
+        xqi_log_error("do_privileged_startx: %s: killed by signal %d", path, WTERMSIG(status));
+        return false;
+    }
+    if(WEXITSTATUS(status) != 0) {
+        xqi_log_error("do_privileged_startx: %s: exited with status %d", path, WEXITSTATUS(status));
+        return false;
+    }
+    return true;
+}
+
 kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))) {
     kern_return_t retval = KERN_SUCCESS;
-    char fn_buf[PATH_MAX + 1];
-    char *s;
-    int error_code;
+
+    /* With SIGCHLD ignored, waitpid() cannot return the exit status of a script. */
+    signal(SIGCHLD, SIG_DFL);
+    char fn_buf[PATH_MAX];
     FTS *ftsp;
     FTSENT *ftsent;
 
@@ -253,11 +331,6 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
         return KERN_FAILURE;
     }
 
-    /* Setup the buffer to have the path to the script dir */
-    strncpy(fn_buf, script_dir, PATH_MAX-1);
-    strcat(fn_buf, "/");
-    s = strrchr(fn_buf, 0);
-
     /* Iterate over these files in alphabetical order */
     for(; ftsent; ftsent = ftsent->fts_link) {
         /* This daemon runs as root. It must not follow symlinks or run special files. */
@@ -270,14 +343,14 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
             continue;
         }
 
-        /* Complete the full path filename in fn_buf */
-        strcpy(s, ftsent->fts_name);
+        int len = snprintf(fn_buf, sizeof(fn_buf), "%s/%s", script_dir, ftsent->fts_name);
+        if(len < 0 || (size_t)len >= sizeof(fn_buf)) {
+            xqi_log_error("do_privileged_startx: %s: path too long", ftsent->fts_name);
+            retval = KERN_FAILURE;
+            continue;
+        }
 
-        /* Run it */
-        error_code = system(fn_buf);
-        if(error_code != 0) {
-            xqi_log_error("do_privileged_startx: %s: exited with status %d",
-                          fn_buf, error_code);
+        if(!run_script(fn_buf)) {
             retval = KERN_FAILURE;
         }
     }

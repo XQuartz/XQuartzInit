@@ -3,9 +3,11 @@
 /* Runs do_privileged_startx() against temporary script directories. */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <ftw.h>
 #include <limits.h>
 #include <mach/mach.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,8 +134,89 @@ static void test_filters_non_regular_files(void) {
     remove_tree(fx.root);
 }
 
+/* Runs a directory that holds one failing script and one later script. The failure must fail the request only. */
+static void check_failure_is_reported(const char *name, const char *body) {
+    struct fixture fx;
+    fixture_init(&fx);
+
+    write_file(fx.scripts, "10-failing", body, 0755);
+    write_marker_script(fx.scripts, "20-after", fx.markers, "after", 0, 0755);
+
+    kern_return_t kr = fixture_run(&fx);
+    CHECK(kr == KERN_FAILURE, "%s must fail the request (kr=%d)", name, kr);
+    CHECK(marker_exists(fx.markers, "after"), "%s stopped the later scripts", name);
+
+    remove_tree(fx.root);
+}
+
+static void test_reports_script_failures(void) {
+    check_failure_is_reported("a non-zero exit status", "#!/bin/sh\nexit 3\n");
+    check_failure_is_reported("a signal", "#!/bin/sh\nkill -KILL $$\n");
+    check_failure_is_reported("a missing interpreter line", "echo no interpreter line\n");
+}
+
+/* A script starts with only stdin, stdout and stderr open, whatever the daemon holds. */
+static void test_script_does_not_inherit_descriptors(void) {
+    struct fixture fx;
+    fixture_init(&fx);
+
+    int fd = open("/dev/null", O_RDONLY);
+    CHECK(fd > STDERR_FILENO, "open: %s", strerror(errno));
+    char body[PATH_MAX * 2];
+    snprintf(body, sizeof(body),
+             "#!/bin/sh\n[ -e /dev/fd/%d ] && : > '%s/leaked'\n[ -e /dev/fd/0 ] && : > '%s/stdin'\n", fd,
+             fx.markers, fx.markers);
+    write_file(fx.scripts, "10-fds", body, 0755);
+
+    kern_return_t kr = fixture_run(&fx);
+    CHECK(kr == KERN_SUCCESS, "descriptor script failed (kr=%d)", kr);
+    CHECK(!marker_exists(fx.markers, "leaked"), "script inherited descriptor %d", fd);
+    CHECK(marker_exists(fx.markers, "stdin"), "script has no stdin");
+
+    close(fd);
+    remove_tree(fx.root);
+}
+
+/* A file name is never parsed as shell syntax. */
+static void test_name_is_not_shell_syntax(void) {
+    struct fixture fx;
+    fixture_init(&fx);
+
+    write_marker_script(fx.scripts, "10-$(touch injected) 'a b';", fx.markers, "odd-name", 0, 0755);
+
+    char old_cwd[PATH_MAX];
+    CHECK(getcwd(old_cwd, sizeof(old_cwd)) != NULL, "getcwd: %s", strerror(errno));
+    CHECK(chdir(fx.root) == 0, "chdir: %s", strerror(errno));
+
+    kern_return_t kr = fixture_run(&fx);
+    CHECK(kr == KERN_SUCCESS, "script with shell metacharacters in its name failed (kr=%d)", kr);
+    CHECK(marker_exists(fx.markers, "odd-name"), "script with shell metacharacters in its name did not run");
+    CHECK(!marker_exists(fx.root, "injected"), "file name was run as a shell command");
+
+    CHECK(chdir(old_cwd) == 0, "chdir back: %s", strerror(errno));
+    remove_tree(fx.root);
+}
+
+/* A script that succeeds is not reported as failed when the daemon starts with SIGCHLD ignored. */
+static void test_ignored_sigchld(void) {
+    struct fixture fx;
+    fixture_init(&fx);
+    write_marker_script(fx.scripts, "10-script", fx.markers, "script", 0, 0755);
+
+    signal(SIGCHLD, SIG_IGN);
+    kern_return_t kr = fixture_run(&fx);
+    CHECK(kr == KERN_SUCCESS, "SIGCHLD ignored by the daemon failed a successful script (kr=%d)", kr);
+    CHECK(marker_exists(fx.markers, "script"), "script did not run");
+
+    remove_tree(fx.root);
+}
+
 int main(void) {
     test_filters_non_regular_files();
+    test_reports_script_failures();
+    test_script_does_not_inherit_descriptors();
+    test_ignored_sigchld();
+    test_name_is_not_shell_syntax();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
