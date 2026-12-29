@@ -15,8 +15,9 @@
 			<key>BUNDLE_ID_PREFIX.privileged_startx</key>
 				<true/>
 		</dict>
-	<key>TimeOut</key>
-		<integer>120</integer>
+	<!-- Enough for a running batch of scripts, the kill grace period, and the reply flush. See server.c. -->
+	<key>ExitTimeOut</key>
+		<integer>EXIT_TIMEOUT</integer>
 	<key>EnableTransactions</key>
 		<true/>
 	<key>ProcessType</key>
