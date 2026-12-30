@@ -60,7 +60,6 @@ union MaxMsgSize {
     union __ReplyUnion__privileged_startx_subsystem rep;
 };
 
-#ifdef LAUNCH_JOBKEY_MACHSERVICES
 #include <pthread.h>
 static void* idle_thread(void* param __attribute__((unused)));
 
@@ -74,7 +73,6 @@ struct idle_globals {
 };
 
 struct idle_globals idle_globals;
-#endif
 
 #ifndef SCRIPTDIR
 #define SCRIPTDIR "/usr/X11/lib/X11/xinit/privileged_startx.d"
@@ -83,46 +81,11 @@ struct idle_globals idle_globals;
 /* Default script dir */
 const char *script_dir = SCRIPTDIR;
 
-#ifndef LAUNCH_JOBKEY_MACHSERVICES
-static mach_port_t checkin_or_register(char *bname) {
-    kern_return_t kr;
-    mach_port_t mp;
-
-    /* If we're started by launchd or the old mach_init */
-    kr = bootstrap_check_in(bootstrap_port, bname, &mp);
-    if (kr == KERN_SUCCESS)
-        return mp;
-
-    /* We probably were not started by launchd or the old mach_init */
-    kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &mp);
-    if (kr != KERN_SUCCESS) {
-        xqi_log_error("mach_port_allocate(): %s", mach_error_string(kr));
-        exit(EXIT_FAILURE);
-    }
-
-    kr = mach_port_insert_right(mach_task_self(), mp, mp, MACH_MSG_TYPE_MAKE_SEND);
-    if (kr != KERN_SUCCESS) {
-        xqi_log_error("mach_port_insert_right(): %s", mach_error_string(kr));
-        exit(EXIT_FAILURE);
-    }
-
-    kr = bootstrap_register(bootstrap_port, bname, mp);
-    if (kr != KERN_SUCCESS) {
-        xqi_log_error("bootstrap_register(): %s", mach_error_string(kr));
-        exit(EXIT_FAILURE);
-    }
-
-    return mp;
-}
-#endif
-
 int server_main(const char *dir) {
     mach_msg_size_t mxmsgsz = sizeof(union MaxMsgSize) + MAX_TRAILER_SIZE;
     mach_port_t mp;
     kern_return_t kr;
-#ifdef LAUNCH_JOBKEY_MACHSERVICES
     long idle_timeout = DEFAULT_IDLE_TIMEOUT;
-#endif
 
     launch_data_t config = NULL, checkin = NULL, label = NULL;
     const char *labelstr = BUNDLE_ID_PREFIX".privileged_startx";
@@ -157,7 +120,6 @@ int server_main(const char *dir) {
 
     xqi_log_init(labelstr, "privileged_startx");
 
-#ifdef LAUNCH_JOBKEY_MACHSERVICES
     launch_data_t tmv;
     tmv = launch_data_dict_lookup(config, LAUNCH_JOBKEY_TIMEOUT);
     if (tmv) {
@@ -179,9 +141,6 @@ int server_main(const char *dir) {
     }
 
     mp = launch_data_get_machport(svc);
-#else
-    mp = checkin_or_register(BUNDLE_ID_PREFIX".privileged_startx");
-#endif
 
     if (mp == MACH_PORT_NULL) {
         xqi_log_error("NULL mach service: %s", BOOTSTRAP_NAME);
@@ -196,14 +155,12 @@ int server_main(const char *dir) {
         exit(EXIT_FAILURE);
     }
 
-#ifdef LAUNCH_JOBKEY_MACHSERVICES
     /* spawn a thread to monitor our idle timeout */
     pthread_t thread;
     idle_globals.mp = mp;
     idle_globals.timeout = idle_timeout;
     gettimeofday(&idle_globals.lastmsg, NULL);
     pthread_create(&thread, NULL, &idle_thread, NULL);
-#endif
 
     /* Main event loop */
     kr = mach_msg_server(privileged_startx_server, mxmsgsz, mp, 0);
@@ -373,10 +330,8 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
 
     const char * path_argv[2] = {resolved, NULL};
 
-#ifdef LAUNCH_JOBKEY_MACHSERVICES
     /* Store that we were called, so the idle timer will reset */
     gettimeofday(&idle_globals.lastmsg, NULL);
-#endif
 
     /* script_dir contains a set of files to run with root privs when X11 starts */
     ftsp = fts_open((char * const *)path_argv, FTS_PHYSICAL, ftscmp);
@@ -455,7 +410,6 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
 }
 
 kern_return_t do_idle_exit(mach_port_t test_port __attribute__((unused))) {
-#ifdef LAUNCH_JOBKEY_MACHSERVICES
     struct timeval now;
     gettimeofday(&now, NULL);
 
@@ -465,12 +419,8 @@ kern_return_t do_idle_exit(mach_port_t test_port __attribute__((unused))) {
     }
 
     return KERN_SUCCESS;
-#else
-    return KERN_FAILURE;
-#endif
 }
 
-#ifdef LAUNCH_JOBKEY_MACHSERVICES
 static void *idle_thread(void* param __attribute__((unused))) {
     for(;;) {
         struct timeval now;
@@ -486,4 +436,3 @@ static void *idle_thread(void* param __attribute__((unused))) {
     }
     return NULL;
 }
-#endif
