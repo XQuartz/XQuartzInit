@@ -86,6 +86,25 @@ options) for an unprivileged staging install.
 Clients link `libXQuartzInit` with `pkg-config XQuartzInit`. Swift clients pass the module map from
 `pkg-config --variable=modulemap XQuartzInit` via `-fmodule-map-file`.
 
+## privileged_startx scripts
+
+`privileged_startx` runs the executable files in `privileged_startx.d` as root, in name order, when X11 starts.
+The daemon refuses to run a script unless all of these hold:
+
+- The script is a regular file (not a symlink) with the user execute bit set.
+- The script is owned by the user the daemon runs as (root), and group and others cannot write it.
+- The script directory is not a symlink and meets the same owner and write rules.
+- Every parent of the script directory is owned by root or the daemon user, and group and others cannot write it
+  (unless the sticky bit is set). A prefix such as a Homebrew `/usr/local` (`root:admin 0775`) fails this check.
+
+A script that fails these checks makes the request fail, and the other scripts still run. A script directory or parent
+that fails them makes the request fail before any script runs. An installation that runs `meson install` without root
+leaves the scripts owned by that user, so the daemon refuses them.
+
+A script starts with default signals and only stdin (`/dev/null`), stdout and stderr open. No shell runs it, so it needs
+an interpreter line (`#!/bin/sh`). Each script runs in its own process group. The daemon kills the group of a script
+that runs longer than 600 seconds. It does not kill children that a script leaves running after it exits.
+
 ## License
 
 MIT. See `COPYING`. Each source file also states its license in its header.
