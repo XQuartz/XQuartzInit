@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "server.h"
@@ -332,6 +332,51 @@ static void test_idle_timer_restarts_after_scripts(void) {
 }
 #endif
 
+/* A script that hangs is killed together with its children, and the later scripts still run. */
+static void test_kills_hung_script(void) {
+    struct fixture fx;
+    fixture_init(&fx);
+
+    char body[PATH_MAX * 2];
+    snprintf(body, sizeof(body), "#!/bin/sh\nsleep 60 &\necho $! > '%s/child.pid'\nwait\n", fx.markers);
+    write_file(fx.scripts, "10-hang", body, 0755);
+    write_marker_script(fx.scripts, "20-after", fx.markers, "after", 0, 0755);
+
+    unsigned saved_timeout = script_timeout;
+    script_timeout = 10;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    kern_return_t kr = fixture_run(&fx);
+    uint64_t elapsed_seconds = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1000000000ull;
+    script_timeout = saved_timeout;
+
+    CHECK(kr == KERN_FAILURE, "a script that timed out must fail the request (kr=%d)", kr);
+    CHECK(marker_exists(fx.markers, "after"), "a timed-out script stopped the later scripts");
+    CHECK(elapsed_seconds < 30, "the timeout did not stop the script (took %llu s)",
+          (unsigned long long)elapsed_seconds);
+
+    /* The child may need a moment to be reaped after the kill. Poll until a deadline. */
+    char pid_path[PATH_MAX];
+    snprintf(pid_path, sizeof(pid_path), "%s/child.pid", fx.markers);
+    FILE *f = fopen(pid_path, "r");
+    long child = 0;
+    CHECK(f != NULL && fscanf(f, "%ld", &child) == 1 && child > 1, "the script did not record its child");
+    if (f != NULL) {
+        fclose(f);
+    }
+    if (child > 1) {
+        bool gone = false;
+        for (int i = 0; i < 3000 && !gone; i++) {
+            gone = kill((pid_t)child, 0) == -1 && errno == ESRCH;
+            if (!gone) {
+                usleep(10000);
+            }
+        }
+        CHECK(gone, "child process %ld of the timed-out script survived", child);
+    }
+
+    remove_tree(fx.root);
+}
+
 /* The daemon refuses a script directory below an untrusted parent, so the tests need a trusted TMPDIR. */
 static bool temp_dir_is_trusted(void) {
     char path[PATH_MAX], resolved[PATH_MAX];
@@ -351,6 +396,7 @@ int main(void) {
     test_reports_script_failures();
     test_script_does_not_inherit_descriptors();
     test_ignored_sigchld();
+    test_kills_hung_script();
     test_name_is_not_shell_syntax();
     test_rejects_untrusted_files();
     test_rejects_untrusted_directory();

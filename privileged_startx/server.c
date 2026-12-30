@@ -47,6 +47,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 
@@ -77,6 +78,13 @@ struct idle_globals idle_globals;
 
 /* Default script dir */
 const char *script_dir = SCRIPTDIR;
+
+/* A script that runs longer than this is killed, so that it cannot block every later request. */
+#define DEFAULT_SCRIPT_TIMEOUT 600
+unsigned script_timeout = DEFAULT_SCRIPT_TIMEOUT;
+
+/* Time to reap a script after SIGKILL. A script stuck in the kernel is abandoned after this. */
+#define KILL_GRACE_SECONDS 5
 
 #ifndef LAUNCH_JOBKEY_MACHSERVICES
 static mach_port_t checkin_or_register(char *bname) {
@@ -257,6 +265,43 @@ static bool is_trusted(const struct stat *st) {
     return st->st_uid == geteuid() && !(st->st_mode & (S_IWGRP | S_IWOTH));
 }
 
+enum wait_result {
+    WAIT_EXITED,
+    WAIT_TIMED_OUT,
+    WAIT_GONE,
+    WAIT_FAILED,
+};
+
+/* Uptime excludes system sleep, so a sleep does not count against the time a script may run. */
+static uint64_t script_clock_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+/* Polls with waitpid(), so no failure of a wait mechanism can remove the deadline. */
+static enum wait_result wait_until(pid_t pid, uint64_t deadline_ns, int *status) {
+    useconds_t delay_us = 1000;
+
+    for(;;) {
+        pid_t done = waitpid(pid, status, WNOHANG);
+        if(done == pid) {
+            return WAIT_EXITED;
+        }
+        if(done == -1 && errno != EINTR) {
+            xqi_log_error("do_privileged_startx: waitpid(%d): %s", (int)pid, strerror(errno));
+
+            /* With ECHILD, something else reaped the child, so the pid may name another process now. */
+            return errno == ECHILD ? WAIT_GONE : WAIT_FAILED;
+        }
+        if(script_clock_ns() >= deadline_ns) {
+            return WAIT_TIMED_OUT;
+        }
+        usleep(delay_us);
+        if(delay_us < 50000) {
+            delay_us *= 2;
+        }
+    }
+}
+
 /* Runs one script directly, without a shell, so its file name cannot be parsed as shell syntax. */
 static bool run_script(const char *path) {
     posix_spawn_file_actions_t actions;
@@ -289,6 +334,9 @@ static bool run_script(const char *path) {
         err = posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
     }
     if(err == 0) {
+        err = posix_spawnattr_setpgroup(&attr, 0);
+    }
+    if(err == 0) {
         err = posix_spawnattr_setsigdefault(&attr, &all_signals);
     }
     if(err == 0) {
@@ -296,7 +344,7 @@ static bool run_script(const char *path) {
     }
     if(err == 0) {
         err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK |
-                                              POSIX_SPAWN_CLOEXEC_DEFAULT);
+                                              POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT);
     }
     if(err == 0) {
         err = posix_spawn(&pid, path, &actions, &attr, argv, environ);
@@ -309,11 +357,29 @@ static bool run_script(const char *path) {
         return false;
     }
 
-    while(waitpid(pid, &status, 0) == -1) {
-        if(errno != EINTR) {
-            xqi_log_error("do_privileged_startx: %s: waitpid(): %s", path, strerror(errno));
-            return false;
+    uint64_t deadline = script_clock_ns() + (uint64_t)script_timeout * NSEC_PER_SEC;
+    enum wait_result result = wait_until(pid, deadline, &status);
+    if(result == WAIT_TIMED_OUT) {
+        xqi_log_error("do_privileged_startx: %s: timed out after %u seconds, killing it", path, script_timeout);
+
+        /* The script has its own process group, so this kills its children as well. */
+        killpg(pid, SIGKILL);
+        kill(pid, SIGKILL);
+        deadline = script_clock_ns() + KILL_GRACE_SECONDS * NSEC_PER_SEC;
+        if(wait_until(pid, deadline, &status) == WAIT_TIMED_OUT) {
+            /* A script stuck in the kernel stays a zombie until the daemon exits, which it does when idle. */
+            xqi_log_error("do_privileged_startx: %s: still running after SIGKILL", path);
         }
+        return false;
+    }
+    if(result == WAIT_GONE) {
+        return false;
+    }
+    if(result == WAIT_FAILED) {
+        /* Do not leave the script running while the next one starts. */
+        killpg(pid, SIGKILL);
+        kill(pid, SIGKILL);
+        return false;
     }
 
     if(WIFSIGNALED(status)) {

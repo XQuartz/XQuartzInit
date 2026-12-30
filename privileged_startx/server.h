@@ -12,6 +12,9 @@
 /* Directory that holds the scripts to run. */
 extern const char *script_dir;
 
+/* Seconds a script may run before it is killed. */
+extern unsigned script_timeout;
+
 #ifdef LAUNCH_JOBKEY_MACHSERVICES
 /* State shared by the request thread and the idle thread. */
 struct idle_globals {
