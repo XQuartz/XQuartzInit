@@ -39,6 +39,7 @@ executable(
   # The generated headers are inputs to the hand-written sources as well.
   sources: [privileged_startx_mig[0], privileged_startx_mig[2]],
   c_args: [
+    '-fblocks',
     f'-DXINITDIR="@xinitdir@"',
     f'-DSCRIPTDIR="@privstartxdir@"',
     f'-DBINDIR="@bindir@"',
@@ -61,6 +62,7 @@ test(
     include_directories: [top_inc, common_inc, include_directories('.', '..')],
     link_with: xqi_log,
     sources: [privileged_startx_mig[0], privileged_startx_mig[2]],
+    c_args: ['-fblocks'],
   ),
   timeout: 120,
 )

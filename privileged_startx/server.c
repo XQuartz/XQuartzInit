@@ -30,6 +30,7 @@
 # include "config.h"
 #endif
 
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
@@ -47,6 +48,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 
@@ -75,6 +77,13 @@ struct idle_globals idle_globals;
 
 /* Default script dir */
 const char *script_dir = SCRIPTDIR;
+
+/* A script that runs longer than this is killed, so that it cannot block every later request. */
+#define DEFAULT_SCRIPT_TIMEOUT 600
+unsigned script_timeout = DEFAULT_SCRIPT_TIMEOUT;
+
+/* Grace period between SIGTERM and SIGKILL when a script times out. */
+#define KILL_GRACE_SECONDS 5
 
 uint64_t idle_clock_ns(void) {
     return clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -212,6 +221,97 @@ static bool is_trusted(const struct stat *st) {
     return st->st_uid == geteuid() && !(st->st_mode & (S_IWGRP | S_IWOTH));
 }
 
+enum wait_result {
+    WAIT_EXITED,
+    WAIT_TIMED_OUT,
+    WAIT_FAILED,
+};
+
+/* A script has its own process group, so this kills its children too; kill(pid) covers one that changed groups. */
+static void kill_script(pid_t pid, int sig) {
+    killpg(pid, sig);
+    kill(pid, sig);
+}
+
+/*
+ * Waits for pid until it exits or times out, sending SIGTERM then SIGKILL after KILL_GRACE_SECONDS on timeout.
+ * Always reaps pid before returning.
+ */
+static enum wait_result wait_for_script(pid_t pid, unsigned timeout_seconds, int *status) {
+    pid_t done = waitpid(pid, status, WNOHANG);
+    if (done == pid) {
+        return WAIT_EXITED;
+    }
+    if (done == -1 && errno != EINTR) {
+        xqi_log_error("do_privileged_startx: waitpid(%d): %s", (int)pid, strerror(errno));
+        return WAIT_FAILED;
+    }
+
+    dispatch_queue_t queue = dispatch_queue_create("privileged_startx.wait", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t proc_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid,
+                                                        DISPATCH_PROC_EXIT, queue);
+    dispatch_source_t timer_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block bool resolved = false;
+    __block bool term_sent = false;
+    __block bool timed_out = false;
+
+    void (^finish)(void) = ^{
+        if (!resolved) {
+            resolved = true;
+            dispatch_source_cancel(proc_src);
+            dispatch_source_cancel(timer_src);
+            dispatch_semaphore_signal(sem);
+        }
+    };
+
+    dispatch_source_set_event_handler(proc_src, ^{
+        finish();
+    });
+    dispatch_source_set_event_handler(timer_src, ^{
+        if (!term_sent) {
+            term_sent = true;
+            timed_out = true;
+            kill_script(pid, SIGTERM);
+            dispatch_source_set_timer(timer_src,
+                                      dispatch_time(DISPATCH_TIME_NOW,
+                                                    (int64_t)KILL_GRACE_SECONDS * (int64_t)NSEC_PER_SEC),
+                                      DISPATCH_TIME_FOREVER, 0);
+        } else {
+            kill_script(pid, SIGKILL);
+            finish();
+        }
+    });
+    /* dispatch_time() uses the uptime clock, so system sleep does not count against the script. */
+    dispatch_source_set_timer(timer_src,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_seconds * (int64_t)NSEC_PER_SEC),
+                              DISPATCH_TIME_FOREVER, 0);
+
+    dispatch_activate(proc_src);
+    dispatch_activate(timer_src);
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+
+    /* Drain the serial queue so neither cancelled handler can run after this frame returns. */
+    dispatch_sync(queue, ^{});
+    dispatch_release(proc_src);
+    dispatch_release(timer_src);
+    dispatch_release(sem);
+    dispatch_release(queue);
+
+    /* Kill any remaining descendants in the process group, even if the script exited on SIGTERM. */
+    if (timed_out) {
+        kill_script(pid, SIGKILL);
+    }
+
+    while (waitpid(pid, status, 0) == -1) {
+        if (errno != EINTR) {
+            xqi_log_error("do_privileged_startx: waitpid(%d): %s", (int)pid, strerror(errno));
+            return WAIT_FAILED;
+        }
+    }
+    return timed_out ? WAIT_TIMED_OUT : WAIT_EXITED;
+}
+
 /* Runs one script directly, without a shell, so its file name cannot be parsed as shell syntax. */
 static bool run_script(const char *path) {
     posix_spawn_file_actions_t actions;
@@ -244,6 +344,9 @@ static bool run_script(const char *path) {
         err = posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
     }
     if(err == 0) {
+        err = posix_spawnattr_setpgroup(&attr, 0);
+    }
+    if(err == 0) {
         err = posix_spawnattr_setsigdefault(&attr, &all_signals);
     }
     if(err == 0) {
@@ -251,7 +354,7 @@ static bool run_script(const char *path) {
     }
     if(err == 0) {
         err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK |
-                                              POSIX_SPAWN_CLOEXEC_DEFAULT);
+                                              POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT);
     }
     if(err == 0) {
         err = posix_spawn(&pid, path, &actions, &attr, argv, environ);
@@ -264,11 +367,13 @@ static bool run_script(const char *path) {
         return false;
     }
 
-    while(waitpid(pid, &status, 0) == -1) {
-        if(errno != EINTR) {
-            xqi_log_error("do_privileged_startx: %s: waitpid(): %s", path, strerror(errno));
-            return false;
-        }
+    enum wait_result result = wait_for_script(pid, script_timeout, &status);
+    if (result == WAIT_TIMED_OUT) {
+        xqi_log_error("do_privileged_startx: %s: timed out after %u seconds, killed", path, script_timeout);
+        return false;
+    }
+    if (result != WAIT_EXITED) {
+        return false;
     }
 
     if(WIFSIGNALED(status)) {
