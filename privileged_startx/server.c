@@ -48,6 +48,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <xpc/xpc.h>
 
 #include "xqi_log.h"
 
@@ -126,6 +127,15 @@ static long idle_seconds(void) {
     return (long)((now - last) / NSEC_PER_SEC);
 }
 #endif
+
+/* The job sets EnableTransactions, so launchd may kill it whenever no transaction is open. */
+static bool transaction_open;
+
+static boolean_t request_demux(mach_msg_header_t *in, mach_msg_header_t *out) {
+    xpc_transaction_begin();
+    transaction_open = true;
+    return privileged_startx_server(in, out);
+}
 
 int server_main(const char *dir) {
     mach_msg_size_t mxmsgsz = sizeof(union MaxMsgSize) + MAX_TRAILER_SIZE;
@@ -216,14 +226,24 @@ int server_main(const char *dir) {
     pthread_create(&thread, NULL, &idle_thread, NULL);
 #endif
 
-    /* Main event loop */
-    kr = mach_msg_server(privileged_startx_server, mxmsgsz, mp, 0);
-    if (kr != KERN_SUCCESS) {
-        xqi_log_error("mach_msg_server(mp): %s", mach_error_string(kr));
-        exit(EXIT_FAILURE);
-    }
+    /* Main event loop. A transaction covers each request from dispatch until its reply is sent. */
+    for (;;) {
+        kr = mach_msg_server_once(request_demux, mxmsgsz, mp, 0);
+        if (transaction_open) {
+            xpc_transaction_end();
+            transaction_open = false;
+        }
 
-    exit(EXIT_SUCCESS);
+        /* A client that gave up or sent an oversized message must not stop the daemon. */
+        if (kr == MACH_SEND_INVALID_DEST || kr == MACH_RCV_TOO_LARGE) {
+            xqi_log_error("mach_msg_server_once(mp): %s", mach_error_string(kr));
+            continue;
+        }
+        if (kr != KERN_SUCCESS) {
+            xqi_log_error("mach_msg_server_once(mp): %s", mach_error_string(kr));
+            exit(EXIT_FAILURE);
+        }
+    }
 }
 
 static int ftscmp(const FTSENT **a, const FTSENT **b) {
@@ -477,6 +497,11 @@ kern_return_t do_privileged_startx(mach_port_t test_port __attribute__((unused))
 kern_return_t do_idle_exit(mach_port_t test_port __attribute__((unused))) {
 #ifdef LAUNCH_JOBKEY_MACHSERVICES
     if (idle_seconds() >= idle_globals.timeout) {
+        /* Close the request transaction first, so launchd sees a clean exit. */
+        if(transaction_open) {
+            xpc_transaction_end();
+            transaction_open = false;
+        }
         exit(EXIT_SUCCESS);
     }
 
