@@ -329,6 +329,49 @@ static void slow_recheckin(uint64_t generation)
     });
 }
 
+/* One factory, so the first check-in and any retry install the same event handler. */
+static xpc_connection_t _Nullable make_connection(void)
+{
+    xpc_connection_t _Nullable connection = xpc_connection_create_mach_service(XQI_CHECKIN_SERVICE,
+                                                                               connection_queue, 0);
+
+    if (connection == nil) {
+        return nil;
+    }
+    /* The connection owns its handler, so the handler holds the connection weakly. */
+    __weak xpc_connection_t weak_connection = connection;
+
+    xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
+        xpc_connection_t _Nullable source = weak_connection;
+
+        if (source == nil) {
+            return;
+        }
+        if (event == XPC_ERROR_CONNECTION_INVALID) {
+            if (source == kept_connection) {
+                drop_kept_connection();
+            } else if (source == pending_connection) {
+                pending_invalid = YES;
+            }
+            return;
+        }
+        /* The job exited while the app is running; sending a message will launch a new instance. */
+        if (event != XPC_ERROR_CONNECTION_INTERRUPTED) {
+            return;
+        }
+        if (source == kept_connection) {
+            if (recheckin_active) {
+                recheckin_interrupted = YES;
+            } else {
+                recheckin(kept_generation, 0);
+            }
+        } else if (source == pending_connection) {
+            pending_interrupted = YES;
+        }
+    });
+    return connection;
+}
+
 static void recheckin(uint64_t generation, unsigned attempt)
 {
     xpc_connection_t _Nullable connection = kept_connection;
@@ -407,43 +450,12 @@ static XQICheckIn *_Nullable checkin_locked(NSDate *deadline, NSError *_Nullable
         if (attempt + 1 < MaxAttempts && seconds > (AttemptSeconds << attempt)) {
             seconds = AttemptSeconds << attempt;
         }
-        xpc_connection_t _Nullable connection = xpc_connection_create_mach_service(XQI_CHECKIN_SERVICE,
-                                                                                   connection_queue, 0);
+        xpc_connection_t _Nullable connection = make_connection();
+
         if (connection == nil) {
             failure = make_error(ENOMEM, @"Failed to create XPC connection to launchd_startx.");
             break;
         }
-        /* The connection owns its handler, so the handler holds the connection weakly. */
-        __weak xpc_connection_t weak_connection = connection;
-
-        xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
-            xpc_connection_t _Nullable source = weak_connection;
-
-            if (source == nil) {
-                return;
-            }
-            if (event == XPC_ERROR_CONNECTION_INVALID) {
-                if (source == kept_connection) {
-                    drop_kept_connection();
-                } else if (source == pending_connection) {
-                    pending_invalid = YES;
-                }
-                return;
-            }
-            /* The job exited while the app is running; sending a message will launch a new instance. */
-            if (event != XPC_ERROR_CONNECTION_INTERRUPTED) {
-                return;
-            }
-            if (source == kept_connection) {
-                if (recheckin_active) {
-                    recheckin_interrupted = YES;
-                } else {
-                    recheckin(kept_generation, 0);
-                }
-            } else if (source == pending_connection) {
-                pending_interrupted = YES;
-            }
-        });
 
         /* Track the in-flight connection so no interrupt is lost between the reply and installing kept_connection. */
         dispatch_sync(connection_queue, ^{
