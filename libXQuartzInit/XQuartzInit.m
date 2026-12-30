@@ -329,7 +329,7 @@ static void slow_recheckin(uint64_t generation)
     });
 }
 
-/* One factory, so the first check-in and any retry install the same event handler. */
+/* One factory, so the first check-in and the retry after ESTALE install the same event handler. */
 static xpc_connection_t _Nullable make_connection(void)
 {
     xpc_connection_t _Nullable connection = xpc_connection_create_mach_service(XQI_CHECKIN_SERVICE,
@@ -372,6 +372,26 @@ static xpc_connection_t _Nullable make_connection(void)
     return connection;
 }
 
+/*
+ * A job that replied ESTALE exits when its peer closes the connection. Retry on a new connection so the old one can
+ * close and the job can exit immediately.
+ */
+static void replace_kept_connection(void)
+{
+    xpc_connection_t _Nullable fresh = make_connection();
+    xpc_connection_t _Nullable old = kept_connection;
+
+    if (fresh == nil) {
+        log_message(@"Failed to create a new connection to launchd_startx; the old job will exit on timeout.");
+        return;
+    }
+    kept_connection = fresh;
+    xpc_connection_activate(fresh);
+    if (old != nil) {
+        xpc_connection_cancel(old);
+    }
+}
+
 static void recheckin(uint64_t generation, unsigned attempt)
 {
     xpc_connection_t _Nullable connection = kept_connection;
@@ -406,6 +426,7 @@ static void recheckin(uint64_t generation, unsigned attempt)
             } else if ((code == ESTALE || code == EAGAIN) && attempt + 1 < MaxAttempts) {
                 if (code == ESTALE) {
                     last_stale_version = version;
+                    replace_kept_connection();
                 }
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (RetryDelaySeconds << attempt) * NSEC_PER_SEC),
                                connection_queue, ^{ recheckin(generation, attempt + 1); });
@@ -416,6 +437,9 @@ static void recheckin(uint64_t generation, unsigned attempt)
                 log_message(@"launchd_startx refused re-check-in after restart: %@ (%@)",
                             message ?: @"no message", posix_message(err));
                 if (code == ESTALE || code == EAGAIN) {
+                    if (code == ESTALE) {
+                        replace_kept_connection();
+                    }
                     slow_recheckin(generation);
                 } else {
                     drop_kept_connection();

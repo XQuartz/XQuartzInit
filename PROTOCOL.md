@@ -36,11 +36,13 @@ launched_for  string "client" if the job launched the app; "checkin" if the app 
 EPROTO  The version or op is invalid, or the peer has exited.
 ENOENT  The app requested a socket other than "DISPLAY", or the job has no socket and the app holds none.
 EBUSY   Another process already holds the socket.
-EAGAIN  Too many check-ins are waiting for the app launch to complete. The app can retry.
+EAGAIN  Too many check-ins are waiting for the app launch to complete, or the job is exiting after ESTALE.
+        The app can retry.
 EMFILE  The job could not duplicate the descriptor. The app can retry.
 ESTALE  The request version is newer than the job's protocol version. The job sends this reply and exits so
-        launchd starts the newer job for the next message, and the library retries. If another process holds
-        the socket, the job stays running and replies EBUSY instead.
+        launchd starts the newer job for the next message, and the library retries. The job exits when the
+        client closes its connection, or after 2 seconds. A client cancels the connection and retries on a new
+        one. If another process holds the socket, the job stays running and replies EBUSY instead.
 ENOTSUP The job is running the legacy startup flow (for an app without XQuartzInitProtocol >= 1) and does not
         accept check-ins.
 ```

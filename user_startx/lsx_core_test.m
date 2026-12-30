@@ -56,6 +56,7 @@ struct fixture {
     bool launch_early;         /* Report started=true immediately before the final launch result. */
     pid_t library_peer;        /* Fallback PID for requests without test_pid (as sent by libXQuartzInit). */
     unsigned launch_wait;      /* Max wait for the launch result (0 uses the default). */
+    unsigned stale_exit;       /* Max wait for the client to close after ESTALE (0 uses the default). */
     unsigned warn_seconds;     /* Seconds before an unresponsive launch gives up (0 uses the default, 30). */
     bool no_socket;            /* Simulate a job started without a DISPLAY socket. */
     dispatch_semaphore_t _Nullable launch_gate;  /* If set, fake_launch waits for this before reporting. */
@@ -192,6 +193,7 @@ static void start_with(struct fixture *f, unsigned wait_seconds)
     c.waitSeconds = wait_seconds;
     c.warnSeconds = f->warn_seconds != 0 ? f->warn_seconds : 30;
     c.launchWaitSeconds = f->launch_wait;
+    c.staleExitSeconds = f->stale_exit;
     f->job = [[LSXJob alloc] initWithConfig:c];
     [f->job start];
 }
@@ -373,16 +375,45 @@ static void test_job_older_than_client(void)
     struct fixture f;
     pid_t app = spawn_sleeper();
 
-    /* A newer client gets ESTALE, and the job exits so launchd can start a newer version. */
+    /* A newer client gets ESTALE. The job waits for the client to close, then exits so launchd starts a newer one. */
     f = (struct fixture){ 0 };
     f.launch_pid = app;
+    f.stale_exit = 30;
     start_with(&f, 10);
     xpc_connection_t c = connect_to(&f);
 
     xpc_object_t r = request(c, XQI_PROTOCOL_VERSION + 1, XQI_OP_CHECKIN, app);
     CHECK(xpc_dictionary_get_int64(r, XQI_KEY_ERROR) == ESTALE);
     CHECK(xpc_dictionary_get_string(r, XQI_KEY_ERROR_MESSAGE) != NULL);
+
+    /* The job stays up while the client is connected, and tells another client to retry. */
+    CHECK(!finished_within(&f, 0.5));
+    xpc_connection_t other = connect_to(&f);
+    CHECK(xpc_dictionary_get_int64(checkin(other, app), XQI_KEY_ERROR) == EAGAIN);
+
+    /* The job exits once the client closes its connection. */
+    xpc_connection_cancel(c);
     CHECK(finished_within(&f, 5));
+    CHECK(f.status == 0);
+    stop(app);
+    finish_fixture(&f);
+}
+
+static void test_job_older_than_client_that_stays_connected(void)
+{
+    struct fixture f;
+    pid_t app = spawn_sleeper();
+
+    /* A client that keeps its connection open does not hold the job up beyond the stale exit timeout. */
+    f = (struct fixture){ 0 };
+    f.launch_pid = app;
+    f.stale_exit = 1;
+    start_with(&f, 10);
+    xpc_connection_t c = connect_to(&f);
+
+    xpc_object_t r = request(c, XQI_PROTOCOL_VERSION + 1, XQI_OP_CHECKIN, app);
+    CHECK(xpc_dictionary_get_int64(r, XQI_KEY_ERROR) == ESTALE);
+    CHECK(finished_within(&f, 10));
     CHECK(f.status == 0);
     stop(app);
     finish_fixture(&f);
@@ -1092,6 +1123,7 @@ int main(void)
     RUN(test_checkin_hands_off_the_socket);
     RUN(test_bad_requests);
     RUN(test_job_older_than_client);
+    RUN(test_job_older_than_client_that_stays_connected);
     RUN(test_job_older_than_client_with_a_holder);
     RUN(test_client_library);
     RUN(test_client_library_errors);

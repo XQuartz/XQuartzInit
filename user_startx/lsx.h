@@ -44,6 +44,7 @@ typedef void (^LSXLaunchDone)(LSXLaunchResult result);
 @property (nonatomic) unsigned waitSeconds;                             /* Wait for a check-in after a failed launch. */
 @property (nonatomic) unsigned warnSeconds;                             /* Warn if no check-in follows a launch. */
 @property (nonatomic) unsigned launchWaitSeconds;                       /* Max wait for launch result (0 -> 3 s). */
+@property (nonatomic) unsigned staleExitSeconds;                        /* Max wait after ESTALE (0 -> 2 s). */
 @end
 
 @interface LSXJob : NSObject

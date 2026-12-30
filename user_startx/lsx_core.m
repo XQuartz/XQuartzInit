@@ -29,6 +29,7 @@ NS_ASSUME_NONNULL_BEGIN
     pid_t _launched;                            /* PID returned by the launcher (0 if none). */
     bool _launchedNew;
     bool _exiting;                              /* ESTALE exit is queued; reject further check-ins. */
+    xpc_connection_t _Nullable _staleRemote;    /* Peer that received ESTALE; the job exits when it closes. */
     bool _finished;
     bool _launchPending;                        /* True until the launch reports or times out. */
     dispatch_source_t _Nullable _trackedSrc;    /* Exit watch for the tracked process. */
@@ -54,6 +55,7 @@ NS_ASSUME_NONNULL_BEGIN
         c.waitSeconds = config.waitSeconds;
         c.warnSeconds = config.warnSeconds;
         c.launchWaitSeconds = config.launchWaitSeconds != 0 ? config.launchWaitSeconds : 3;
+        c.staleExitSeconds = config.staleExitSeconds != 0 ? config.staleExitSeconds : 2;
         _c = c;
         _fd = c.x11FD;
         _launchPending = true;
@@ -77,6 +79,7 @@ NS_ASSUME_NONNULL_BEGIN
 {
     _finished = true;
     _exiting = true;
+    _staleRemote = nil;
     [self cancelSource:&_timer];
     [self cancelSource:&_launchTimer];
     [self cancelSource:&_trackedSrc];
@@ -230,9 +233,6 @@ NS_ASSUME_NONNULL_BEGIN
     }
     _deferred = nil;
     for (xpc_object_t msg in deferred) {
-        if (!self.active) {
-            break;
-        }
         [self handleCheckin:msg];
     }
 }
@@ -375,7 +375,19 @@ static void set_error(xpc_object_t reply, int err, const char *_Nullable message
 
 - (void)handleCheckin:(xpc_object_t)msg
 {
-    if (!self.active) {
+    if (_finished) {
+        return;
+    }
+
+    /* Reject check-ins during the exit wait with EAGAIN so the client retries on the new job. */
+    if (_exiting) {
+        xpc_connection_t peer = xpc_dictionary_get_remote_connection(msg);
+        xpc_object_t busy = xpc_dictionary_create_reply(msg);
+
+        if (peer != nil && busy != nil) {
+            set_error(busy, EAGAIN, "launchd_startx is exiting. Retry the check-in.");
+            xpc_connection_send_message(peer, busy);
+        }
         return;
     }
 
@@ -411,15 +423,17 @@ static void set_error(xpc_object_t reply, int err, const char *_Nullable message
         return;
     }
 
-    /* Bound shutdown in case the peer stops reading before the barrier drains. */
-    [self armTimer:5 fire:^{ [self finish:0]; }];
-    xpc_connection_send_barrier(remote, ^{
-        dispatch_async(self->_c.queue, ^{
-            if (self->_holder == 0 || self->_holder == pid) {
-                [self finish:0];
-            }
-        });
-    });
+    /*
+     * Exiting right after the send can turn the reply into a connection error on the client. Wait until the client
+     * closes its connection after it reads the reply. The timer bounds the wait for a client that stays connected.
+     */
+    _staleRemote = remote;
+    [self armTimer:_c.staleExitSeconds fire:^{ [self finish:0]; }];
+
+    /* A deferred check-in can outlive its peer, in which case no close event will arrive. */
+    if (![_peers containsObject:remote]) {
+        [self finish:0];
+    }
 }
 
 #pragma mark - Start
@@ -462,7 +476,7 @@ static void set_error(xpc_object_t reply, int err, const char *_Nullable message
             }
             return;
         }
-        if (!self.active) {
+        if (self->_finished) {
             xpc_connection_cancel(peer);
             return;
         }
@@ -471,9 +485,12 @@ static void set_error(xpc_object_t reply, int err, const char *_Nullable message
         xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
             if (msg == XPC_ERROR_CONNECTION_INVALID) {
                 [self->_peers removeObject:peer];
+                if (peer == self->_staleRemote) {
+                    [self finish:0];
+                }
                 return;
             }
-            if (self.active && xpc_get_type(msg) == XPC_TYPE_DICTIONARY) {
+            if (!self->_finished && xpc_get_type(msg) == XPC_TYPE_DICTIONARY) {
                 [self handleCheckin:msg];
             }
         });
